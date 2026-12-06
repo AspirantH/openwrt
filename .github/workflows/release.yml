@@ -1,0 +1,774 @@
+#=================================================
+# https://github.com/P3TERX/Actions-OpenWrt
+# Description: Build OpenWrt using GitHub Actions
+# Lisence: MIT
+# Author: P3TERX
+# Blog: https://p3terx.com
+#=================================================
+
+name: build & transfer
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [packages-updated]
+
+env:
+  REPO_TOKEN: ${{ secrets.TOKEN_OPENWRT }}
+  WECHAT_NOTICE: ${{ secrets.WECHAT_NOTICE }}
+  WPUSH: ${{ secrets.WPUSH }}
+  TZ: Asia/Shanghai
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    name: Check upstream updates
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      changed_packages: ${{ steps.check.outputs.changed_packages }}
+    steps:
+      - name: Check openwrt-packages commits
+        id: check
+        run: |
+          COMMITS_JSON=$(curl -s -H "Authorization: token ${{ secrets.TOKEN_OPENWRT }}" \
+            "https://api.github.com/repos/AspirantH/openwrt-packages/commits?per_page=2")
+
+          latest_sha=$(echo "$COMMITS_JSON" | jq -r '.[0].sha // empty')
+          prev_sha=$(echo "$COMMITS_JSON"   | jq -r '.[1].sha // empty')
+
+          if [ -z "$latest_sha" ] || [ "$latest_sha" == "null" ]; then
+            echo "Failed to fetch latest SHA, forcing build."
+            echo "should_build=true" >> $GITHUB_OUTPUT
+            echo "changed_packages=" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          echo "latest_sha=$latest_sha"
+          echo "prev_sha=$prev_sha"
+
+          CHANGED_PACKAGES=""
+          if [ "${{ github.event_name }}" == "repository_dispatch" ] && [ -n "$prev_sha" ]; then
+            COMPARE_JSON=$(curl -s -H "Authorization: token ${{ secrets.TOKEN_OPENWRT }}" \
+              "https://api.github.com/repos/AspirantH/openwrt-packages/compare/${prev_sha}...${latest_sha}")
+
+            CHANGED_PACKAGES=$(echo "$COMPARE_JSON" | \
+              jq -r '.files[]?.filename // empty' | \
+              awk -F'/' 'NF>1 {print $1}' | \
+              sort -u | \
+              head -20)
+
+            if [ -z "$CHANGED_PACKAGES" ]; then
+              CHANGED_PACKAGES=$(echo "$COMPARE_JSON" | \
+                jq -r '.files[]?.filename // empty' | head -10 | sed 's/^/- /')
+              [ -z "$CHANGED_PACKAGES" ] && CHANGED_PACKAGES="（Compare API 未返回变更文件，可能提交范围过大或权限不足）"
+            fi
+
+            PKG_LIST=$(echo "$CHANGED_PACKAGES" | sed 's/^/- /')
+            COMMIT_URL="https://github.com/AspirantH/openwrt-packages/compare/${prev_sha}...${latest_sha}"
+
+            CONTENT=$(printf '%s\n' \
+              "软件仓库有新的提交，已触发 OpenWrt 编译。" \
+              "" \
+              "仓库：AspirantH/openwrt-packages" \
+              "范围：${prev_sha:0:8} → ${latest_sha:0:8}" \
+              "" \
+              "更新的软件包：" \
+              "${PKG_LIST}" \
+              "" \
+              "代码提交对比：" \
+              "${COMMIT_URL}" \
+              "" \
+              "编译日志：" \
+              "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
+
+            curl -sS -X POST 'https://api.wpush.cn/api/v1/send' \
+              --data-urlencode "apikey=${{ secrets.WPUSH }}" \
+              --data-urlencode "title=软件包更新，触发 OpenWrt 编译" \
+              --data-urlencode "content=${CONTENT}" \
+              -o /dev/null -w "WPush HTTP %{http_code}\n" || true
+          fi
+
+          PKGS_ONE_LINE=$(printf '%s' "$CHANGED_PACKAGES" | tr '\n' ',' | sed 's/,$//')
+          echo "changed_packages=${PKGS_ONE_LINE}" >> $GITHUB_OUTPUT
+          echo "should_build=true" >> $GITHUB_OUTPUT
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    name: Build ${{matrix.target}}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ["${{ github.event.client_payload.target || 'x86_64' }}"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+        with:
+          fetch-depth: 0
+
+      - name: Load Settings.ini
+        run: |
+          echo ${{matrix.target}}
+          source "${{ github.workspace }}/devices/common/settings.ini"
+          if [ -f "devices/${{matrix.target}}/settings.ini" ]; then
+            source "${{ github.workspace }}/devices/${{matrix.target}}/settings.ini"
+          fi
+          echo "REPO_URL=${REPO_URL}" >> $GITHUB_ENV
+          echo "REPO_BRANCH=${REPO_BRANCH}" >> $GITHUB_ENV
+          echo "CONFIG_FILE=${CONFIG_FILE}" >> $GITHUB_ENV
+          echo "DIY_SH=${DIY_SH}" >> $GITHUB_ENV
+          echo "FREE_UP_DISK=${FREE_UP_DISK}" >> $GITHUB_ENV
+          echo "UPLOAD_BIN_DIR_FOR_ARTIFACT=${UPLOAD_BIN_DIR_FOR_ARTIFACT}" >> $GITHUB_ENV
+          echo "UPLOAD_FIRMWARE_FOR_ARTIFACT=${UPLOAD_FIRMWARE_FOR_ARTIFACT}" >> $GITHUB_ENV
+          echo "UPLOAD_FIRMWARE_FOR_RELEASE=${UPLOAD_FIRMWARE_FOR_RELEASE}" >> $GITHUB_ENV
+          sed -i "1a REPO_TOKEN=${{ secrets.TOKEN_OPENWRT }}" ${{ github.workspace }}/devices/common/diy.sh
+          sed -i "1a TARGET=${{matrix.target}}" ${{ github.workspace }}/devices/common/diy.sh
+
+      - name: Free disk space
+        uses: coder-xiaomo/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Initialization environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install build-essential clang flex bison g++ gawk \
+          gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
+          python3-setuptools rsync swig unzip zlib1g-dev file wget dwarves \
+          llvm python3-pyelftools libpython3-dev aria2 jq qemu-utils ccache rename \
+          libelf-dev device-tree-compiler libgmp3-dev libmpc-dev libfuse-dev \
+          xorriso mtools dosfstools p7zip-full nodejs npm
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+          sudo timedatectl set-timezone "Asia/Shanghai"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
+          echo "node: $(node -v)  npm: $(npm -v)"
+
+      - name: Get current date
+        id: date
+        run: |
+          echo "date=$(date +'%m/%d_%Y_%H/%M')" >> $GITHUB_ENV
+          echo "date2=$(date +'%m/%d %Y')" >> $GITHUB_ENV
+          VERSION="$(echo "${{github.event.action}}" | grep -Eo " [0-9.]+" | sed -e 's/ //')" || true
+          [ "$VERSION" ] && echo "VERSION=$VERSION" >> $GITHUB_ENV || echo "VERSION=$(date +'%m.%d')" >> $GITHUB_ENV
+
+          case "${{ github.event_name }}" in
+            workflow_dispatch)   TRIGGER_SUFFIX="-manual" ;;
+            repository_dispatch) TRIGGER_SUFFIX="-external" ;;
+            *)                   TRIGGER_SUFFIX="" ;;
+          esac
+          echo "TRIGGER_SUFFIX=${TRIGGER_SUFFIX}" >> $GITHUB_ENV
+          echo "Trigger suffix: ${TRIGGER_SUFFIX}"
+
+      - name: Clone source code
+        run: |
+          set -x
+          REPO_BRANCH="${{ env.REPO_BRANCH }}"
+          if [[ ${#REPO_BRANCH} -lt 10 ]]; then
+              git clone $REPO_URL -b ${REPO_BRANCH} openwrt
+          else
+              git clone $REPO_URL openwrt
+              cd openwrt
+              git checkout ${REPO_BRANCH}
+          fi
+
+      - name: Free up disk space
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo mkdir -p -m 777 /mnt/openwrt/build_dir openwrt/staging_dir
+          ln -sf /mnt/openwrt/build_dir openwrt/build_dir
+          sudo ln -sf openwrt/staging_dir /mnt/openwrt/staging_dir
+
+      - name: Load custom configuration
+        run: |
+          function git_clone_path() {
+            trap 'rm -rf "$tmpdir"' RETURN
+            branch="$1" rurl="$2" mv="$3"
+            [[ "$mv" != "mv" ]] && shift 2 || shift 3
+            rootdir="$PWD"
+            tmpdir="$(mktemp -d)" || exit 1
+            if [ ${#branch} -lt 10 ]; then
+            git clone -b "$branch" --depth 1 --filter=blob:none --sparse "$rurl" "$tmpdir"
+            cd "$tmpdir"
+            else
+            git clone --filter=blob:none --sparse "$rurl" "$tmpdir"
+            cd "$tmpdir"
+            git checkout $branch
+            fi
+            if [ "$?" != 0 ]; then
+              echo "error on $rurl"
+              exit 1
+            fi
+            git sparse-checkout init --cone
+            git sparse-checkout set $@
+            [[ "$mv" != "mv" ]] && cp -rn ./* $rootdir/ || mv -n $@/* $rootdir/$@/
+            cd $rootdir
+            }
+          export -f git_clone_path
+          mkdir -p openwrt
+          cp -rf devices/common/. openwrt/
+          cp -rf devices/${{matrix.target}}/. openwrt/
+          cp -rf devices openwrt/
+          cd openwrt
+          chmod +x devices/common/$DIY_SH
+          export DB_PASS="${{ secrets.DB_PASSWORD }}"
+          /bin/bash "devices/common/$DIY_SH"
+          cp -f devices/common/$CONFIG_FILE .config
+          if [ -f "devices/${{matrix.target}}/$CONFIG_FILE" ]; then
+            echo >> .config
+            cat devices/${{matrix.target}}/$CONFIG_FILE >> .config
+          fi
+          if [ -f "devices/${{matrix.target}}/$DIY_SH" ]; then
+            chmod +x devices/${{matrix.target}}/$DIY_SH
+            echo "/bin/bash devices/${{matrix.target}}/$DIY_SH"
+            /bin/bash "devices/${{matrix.target}}/$DIY_SH"
+          fi
+
+      - name: Replace OpenList frontend with FlintyLemming openlist-web
+        run: |
+          set -euo pipefail
+
+          OPENLIST_DIR="openwrt/feeds/AspirantH/openlist"
+          MAKEFILE="$OPENLIST_DIR/Makefile"
+          # 默认跟随 FlintyLemming/openlist-web 最新 Release；如需固定版本，把 latest 改成 vX.Y.Z
+          FRONTEND_REF="latest"
+          FRONTEND_RELEASE="https://github.com/FlintyLemming/openlist-web/releases/${FRONTEND_REF}/download"
+          BUILD_DIR="$(mktemp -d)"
+          trap 'rm -rf "$BUILD_DIR"' EXIT
+
+          echo ">>> [openlist-web] 检查 OpenList 包目录: $OPENLIST_DIR"
+          if [ ! -f "$MAKEFILE" ]; then
+            echo "::error::未找到 $MAKEFILE，feeds install 可能失败"
+            exit 1
+          fi
+
+          echo ">>> [openlist-web] 下载并校验前端产物 ($FRONTEND_REF) ..."
+          curl -fL --retry 3 --retry-delay 2 --connect-timeout 30 \
+            -o "$BUILD_DIR/openlist-web-dist.tar.gz" \
+            "$FRONTEND_RELEASE/openlist-web-dist.tar.gz"
+          curl -fL --retry 3 --retry-delay 2 --connect-timeout 30 \
+            -o "$BUILD_DIR/SHA256SUMS.txt" \
+            "$FRONTEND_RELEASE/SHA256SUMS.txt"
+          (
+            cd "$BUILD_DIR"
+            sha256sum -c --ignore-missing SHA256SUMS.txt
+          )
+
+          echo ">>> [openlist-web] 覆盖 $OPENLIST_DIR/public/dist ..."
+          rm -rf "$OPENLIST_DIR/public/dist"
+          mkdir -p "$OPENLIST_DIR/public/dist"
+          tar -xzf "$BUILD_DIR/openlist-web-dist.tar.gz" -C "$OPENLIST_DIR/public/dist"
+
+          if [ ! -f "$OPENLIST_DIR/public/dist/index.html" ]; then
+            echo "::error::前端产物中未找到 index.html"
+            find "$OPENLIST_DIR/public/dist" -maxdepth 2 -print | head -n 50
+            exit 1
+          fi
+          grep -q 'OPENLIST_CONFIG' "$OPENLIST_DIR/public/dist/index.html"
+          for d in assets images static streamer; do
+            if [ ! -d "$OPENLIST_DIR/public/dist/$d" ]; then
+              echo "::error::前端产物缺少目录: $d"
+              exit 1
+            fi
+          done
+
+          FRONTEND_VERSION="$(cat "$OPENLIST_DIR/public/dist/VERSION" 2>/dev/null || true)"
+          FRONTEND_VERSION="${FRONTEND_VERSION:-$FRONTEND_REF}"
+          echo ">>> [openlist-web] 已获取前端版本: $FRONTEND_VERSION"
+
+          echo ">>> [openlist-web] 改写 OpenWrt 包的 Build/Prepare ..."
+          python3 - "$MAKEFILE" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          text = path.read_text()
+
+          text = re.sub(
+              r"define Download/openlist-frontend\n.*?\nendef\n\n?",
+              "",
+              text,
+              count=1,
+              flags=re.S,
+          )
+          text = re.sub(
+              r"^\$\(eval \$\(call Download,openlist-frontend\)\)\n?",
+              "",
+              text,
+              count=1,
+              flags=re.M,
+          )
+
+          match = re.search(r"define Build/Prepare\n.*?\nendef", text, flags=re.S)
+          if not match:
+              raise SystemExit("Build/Prepare block not found")
+
+          replacement = """define Build/Prepare
+          \t$(call Build/Prepare/Default)
+          \trm -rf $(PKG_BUILD_DIR)/public/dist
+          \tmkdir -p $(PKG_BUILD_DIR)/public/dist
+          \tcp -a $(CURDIR)/public/dist/. $(PKG_BUILD_DIR)/public/dist/
+          endef"""
+          text = text[: match.start()] + replacement + text[match.end() :]
+          path.write_text(text)
+          PY
+
+          python3 - "$MAKEFILE" <<'PY'
+          import sys
+          from pathlib import Path
+
+          text = Path(sys.argv[1]).read_text()
+          checks = {
+              "Build/Prepare copies custom dist": "cp -a $(CURDIR)/public/dist/. $(PKG_BUILD_DIR)/public/dist/" in text,
+              "official frontend archive removed": "openlist-frontend-dist" not in text,
+              "official frontend download removed": "$(call Download,openlist-frontend)" not in text,
+          }
+          failed = [name for name, ok in checks.items() if not ok]
+          if failed:
+              raise SystemExit("verify failed: " + ", ".join(failed))
+          print(">>> [openlist-web] Makefile verify ok")
+          PY
+
+          PKG_VERSION="$(sed -n 's/^PKG_VERSION:=\([^[:space:]]\+\).*/\1/p' "$MAKEFILE" | head -n 1)"
+          if [ -z "$PKG_VERSION" ]; then
+            echo "::error::无法从 Makefile 读取 PKG_VERSION"
+            exit 1
+          fi
+          echo ">>> [openlist-web] 清理旧的 OpenList-$PKG_VERSION 构建缓存 ..."
+          rm -rf openwrt/build_dir/*/OpenList-"$PKG_VERSION"
+
+          echo ">>> [openlist-web] 前端替换完成 ($FRONTEND_VERSION)"
+
+      - name: Defconfig
+        run: |
+          cd openwrt
+          make defconfig
+          if [[ ! "${{matrix.target}}" =~ (amlogic_meson8b|armsr_armv8|bcm27xx_*|rockchip_armv8|sunxi_*|x86_*|siflower_*) ]]; then
+          sed -n '/# Wireless Drivers/,/# end of Wireless Drivers/p' .config | sed -e 's/=m/=n/' >>.config
+          sed -i "s/\(kmod-qca.*\)=m/\1=n/" .config
+          make defconfig
+          fi
+          cat .config
+
+      - name: Cache
+        uses: stupidloud/cachewrtbuild@main
+        with:
+          ccache: 'false'
+          mixkey: ${{ matrix.target }}
+          clean: ${{ contains(github.event.inputs.param, 'nocache') }}
+          prefix: ${{ github.workspace }}/openwrt
+
+      - name: Apply custom files
+        env:
+          PASS: ${{ secrets.DB_PASSWORD }}
+        run: |
+          cd openwrt
+          mkdir -p files
+          7z x -p"$PASS" -o"files" ../devices/common/etc.7z -y -bso0 -bsp0
+
+      - name: Compile the firmware
+        id: compile
+        run: |
+          shopt -s extglob
+          df -hT
+          cd openwrt
+          sed -i '/define prepare_rootfs/a \	find $(1) -name "*-opkg" -delete' include/rootfs.mk
+          echo -e "$(($(nproc)+1)) thread compile"
+          #make -j$(($(nproc)+1)) || { log=$(mktemp); make V=s &>$log; cat $log; exit 1; }
+          make -j1 V=s
+
+      - name: Organize files
+        id: organize
+        continue-on-error: true
+        run: |
+          shopt -s extglob
+          cd openwrt/bin/targets/*/*/
+          cp $GITHUB_WORKSPACE/openwrt/.config ${{matrix.target}}.config || true
+          cp $GITHUB_WORKSPACE/openwrt/build_dir/target-*/linux-*/linux-*/.config ${{matrix.target}}_kernel.config || true
+          Emoji=("🎉" "🤞" "✨" "🎁" "🎈" "🎄" "🎨" "💋" "🍓" "🍕" "🍉" "💐" "🌴" "🚀" "🛸" "🗽" "⛅" "🌈" "🔥" "⛄" "🐶" "🏅" "🦄" "🐤")
+          EMOJI=$(printf "%s\n" "${Emoji[@]}" | shuf -n 1)
+          echo "EMOJI=${EMOJI}" >> $GITHUB_ENV
+          firmware_file=$(find . -name "*-squashfs-combined-efi.img.gz" | head -n1)
+          if [ -z "$firmware_file" ]; then
+            echo "::error::未找到固件文件 *-squashfs-combined-efi.img.gz"
+            ls -lah
+            exit 1
+          fi
+          build_date=$(date +%Y%m%d)
+          release_name="${build_date}-openwrt${TRIGGER_SUFFIX}-x86-64-generic-squashfs-combined-efi.img.gz"
+          cp "$firmware_file" "$release_name"
+          echo "RELEASE_FILE=$(pwd)/$release_name" >> $GITHUB_ENV
+          echo "RELEASE_DIR=$(pwd)" >> $GITHUB_ENV
+          echo "BUILD_DATE=$build_date" >> $GITHUB_ENV
+
+      - name: Prepare ISO generation
+        id: prepare-iso
+        if: env.RELEASE_FILE != ''
+        run: |
+          set -e
+          cd "${{ env.RELEASE_DIR }}"
+          GZ_FILE="$(basename "${{ env.RELEASE_FILE }}")"
+          echo "解压文件: $GZ_FILE"
+          gzip -dkf "$GZ_FILE"
+          IMG_FILE="${GZ_FILE%.gz}"
+          if [ ! -f "$IMG_FILE" ]; then
+            echo "❌ 解压失败: $IMG_FILE"
+            exit 1
+          fi
+          ABS_IMG_PATH=$(realpath "$IMG_FILE")
+          IMG_SIZE=$(stat -c%s "$ABS_IMG_PATH")
+          echo "IMG 路径: $ABS_IMG_PATH"
+          echo "IMG 大小: $(numfmt --to=iec $IMG_SIZE)"
+          echo "IMG_PATH=$ABS_IMG_PATH" >> $GITHUB_OUTPUT
+
+          DATE_PREFIX=$(echo "$GZ_FILE" | grep -oE '^[0-9]{8}')
+          [ -z "$DATE_PREFIX" ] && DATE_PREFIX=$(date +%Y%m%d)
+          ISO_NAME="${DATE_PREFIX}-openwrt${TRIGGER_SUFFIX}-x86-64-generic-squashfs-combined-efi.iso"
+          echo "ISO_NAME=$ISO_NAME" >> $GITHUB_ENV
+          echo "ISO_DATE=$DATE_PREFIX" >> $GITHUB_ENV
+          echo "ISO 文件名: $ISO_NAME"
+
+      - name: Build ISO
+        if: env.RELEASE_FILE != ''
+        continue-on-error: true
+        uses: AspirantH/openwrt-iso@v2
+        with:
+          INPUT_IMG: "${{ steps.prepare-iso.outputs.IMG_PATH }}"
+          OUTPUT_DIR: "${{ github.workspace }}/output"
+          OUTPUT_ISO_NAME: "${{ env.ISO_NAME }}"
+
+      - name: Verify ISO
+        if: env.RELEASE_FILE != ''
+        run: |
+          echo "output 目录内容："
+          ls -lah "${{ github.workspace }}/output/" || true
+          ISO_PATH="${{ github.workspace }}/output/${{ env.ISO_NAME }}"
+          if [ ! -f "$ISO_PATH" ]; then
+            echo "::warning::ISO 未生成: $ISO_PATH（将仅发布固件）"
+          else
+            echo "✅ ISO 生成成功: $ISO_PATH"
+            echo "ISO 大小: $(numfmt --to=iec $(stat -c%s "$ISO_PATH"))"
+          fi
+
+      - name: Create release
+        id: create-release
+        if: env.RELEASE_FILE != ''
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.TOKEN_OPENWRT }}
+        with:
+          files: |
+            ${{ env.RELEASE_FILE }}
+            ${{ github.workspace }}/output/${{ env.ISO_NAME }}
+          name: "${{ env.date2 }} ${{matrix.target}} ${{ env.EMOJI }}"
+          tag_name: "${{ env.date }}_${{matrix.target}}"
+          body: |
+            - 固件: `${{ env.RELEASE_FILE }}`
+            - ISO: `${{ env.ISO_NAME }}`
+          draft: false
+          prerelease: false
+          generate_release_notes: false
+
+      - name: Upload
+        id: upload-webdav
+        if: env.RELEASE_FILE != ''
+        continue-on-error: true
+        env:
+          WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
+          WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
+          WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
+          WEBDAV_PATH: ${{ secrets.WEBDAV_PATH }}
+          WPUSH: ${{ secrets.WPUSH }}
+          RUN_STARTED_AT: ${{ github.run_started_at }}
+          JOB_BUDGET_SEC: "21300"
+          MIN_SPEED_KBPS: "100"
+          CHECK_EVERY_SEC: "30"
+        run: |
+          set -uo pipefail
+
+          fmt_size() {
+            local b=${1:-0}
+            case "$b" in ''|*[!0-9]*) b=0 ;; esac
+            numfmt --to=iec "$b" 2>/dev/null | tr -d ' '
+          }
+          fmt_eta() {
+            local s=${1%.*}; [ -z "$s" ] && s=0; [ "$s" -lt 0 ] && s=0
+            printf '%d:%02d:%02d' $((s/3600)) $(((s%3600)/60)) $((s%60))
+          }
+          now_epoch() { date +%s; }
+
+          RUN_START_EPOCH=$(date -d "$RUN_STARTED_AT" +%s 2>/dev/null || echo "0")
+          case "$RUN_START_EPOCH" in ''|*[!0-9]*) RUN_START_EPOCH=0 ;; esac
+          [ "$RUN_START_EPOCH" -le 0 ] 2>/dev/null && RUN_START_EPOCH=$(now_epoch)
+          elapsed_since_run() { echo $(( $(now_epoch) - RUN_START_EPOCH )); }
+
+          wpush_notice() {
+            local title="$1" content="$2"
+            curl -sS -X POST 'https://api.wpush.cn/api/v1/send' \
+              --data-urlencode "apikey=${WPUSH}" \
+              --data-urlencode "title=${title}" \
+              --data-urlencode "content=${content}" \
+              -o /dev/null -w "WPush HTTP %{http_code}\n" 2>/dev/null || true
+          }
+
+          TOTAL_BYTES=0
+          DONE_BYTES=0
+          HTTP_CODE="?"
+
+          upload_one() {
+            local local_file="$1" remote_url="$2" label="$3"
+            local fname fsize fsize_h prog_file abort_file rpid rc
+            fname="$(basename "$local_file")"
+            fsize=$(stat -c%s "$local_file")
+            fsize_h=$(fmt_size "$fsize")
+            TOTAL_BYTES=$((TOTAL_BYTES + fsize))
+
+            prog_file="$(mktemp)"
+            abort_file="$(mktemp)"
+
+            set +e
+            curl --progress-bar \
+              -T "$local_file" \
+              -u "${WEBDAV_USER}:${WEBDAV_PASS}" \
+              --connect-timeout 60 \
+              --max-time 3600 \
+              --speed-time 120 --speed-limit 1024 \
+              --retry 3 --retry-delay 5 --retry-connrefused \
+              -H "Expect: 100-continue" \
+              -w '%{http_code}\n' -o /dev/null \
+              "$remote_url" > "${prog_file}" 2>&1 &
+            CURL_PID=$!
+
+            (
+              set +e
+              set +o pipefail
+              last_decile=-1; last_up=0; last_t=$(now_epoch); last_check_t=$(now_epoch)
+              while [ ! -f "${prog_file}.done" ]; do
+                sleep 2
+                line=$(tail -n 1 "${prog_file}" 2>/dev/null | tr '\r' '\n' | tail -n 1)
+                pct=$(echo "$line" | grep -m1 -oE '[0-9]+(\.[0-9]+)?%' 2>/dev/null | tr -d '%')
+                pct=${pct%.*}
+                case "$pct" in ''|*[!0-9]*) continue ;; esac
+                up=$(( fsize * pct / 100 ))
+                now=$(now_epoch); dt=$(( now - last_t ))
+                speed=0
+                if [ "$dt" -gt 0 ]; then
+                  speed=$(( (up - last_up) / dt )); [ "$speed" -lt 0 ] && speed=0
+                  last_up=$up; last_t=$now
+                fi
+
+                if [ $(( pct / 10 )) -gt "$last_decile" ] || [ "$pct" -ge 100 ]; then
+                  last_decile=$(( pct / 10 ))
+                  eta="-"
+                  [ "$speed" -gt 0 ] && [ "$up" -lt "$fsize" ] && eta=$(fmt_eta $(( (fsize - up) / speed )))
+                  echo "[${label}] ${pct}%  已传 $(fmt_size "$up") / ${fsize_h}  速度 $(( speed / 1024 )) kB/s  剩余 ${eta}"
+                fi
+
+                if [ "$speed" -gt 0 ] && [ $(( now - last_check_t )) -ge "$CHECK_EVERY_SEC" ]; then
+                  last_check_t=$now
+                  projected=$(( $(elapsed_since_run) + (fsize - up) / speed ))
+                  if [ $(( speed / 1024 )) -lt "$MIN_SPEED_KBPS" ]; then
+                    echo "平均速率过低 $(( speed / 1024 )) kB/s < ${MIN_SPEED_KBPS} kB/s" > "${abort_file}"
+                  elif [ "$projected" -gt "$JOB_BUDGET_SEC" ]; then
+                    echo "预计总耗时 $(( projected / 60 )) 分钟 > 6 小时配额" > "${abort_file}"
+                  fi
+                  if [ -s "${abort_file}" ]; then
+                    reason=$(cat "${abort_file}")
+                    echo "::error::WebDAV 上传中止：${reason}"
+                    wpush_notice "WebDAV 上传中止" "文件：${fname}  大小：${fsize_h}  已传：$(fmt_size "$up") (${pct}%)  原因：${reason}  日志：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+                    kill -TERM "$CURL_PID" 2>/dev/null
+                    sleep 2
+                    kill -KILL "$CURL_PID" 2>/dev/null
+                    return 66
+                  fi
+                fi
+              done
+            ) &
+            rpid=$!
+
+            wait "$CURL_PID"; rc=$?
+
+            touch "${prog_file}.done"
+            wait "$rpid" 2>/dev/null || true
+            HTTP_CODE=$(tail -n 8 "${prog_file}" | grep -m1 -E '^[0-9]{3}$' 2>/dev/null); [ -z "$HTTP_CODE" ] && HTTP_CODE="?"
+            ABORT_REASON=$(cat "${abort_file}" 2>/dev/null)
+            rm -f "$prog_file" "${prog_file}.done" "$abort_file"
+
+            if [ -n "$ABORT_REASON" ]; then
+              echo "[ABORT] ${label}: ${ABORT_REASON}"
+              ABORT_REASON=""
+              return 66
+            fi
+
+            if [ $rc -ne 0 ]; then
+              echo "[FAIL] ${label}: curl=${rc} HTTP=${HTTP_CODE}"
+              return $rc
+            fi
+
+            DONE_BYTES=$((DONE_BYTES + fsize))
+            echo "[DONE] ${label}: ${fsize_h}  上传完成 HTTP=${HTTP_CODE}"
+            return 0
+          }
+
+          WEBDAV_URL="${WEBDAV_URL%/}"
+          WEBDAV_PATH="${WEBDAV_PATH#/}"; WEBDAV_PATH="${WEBDAV_PATH%/}"
+          if [ -n "$WEBDAV_PATH" ]; then REMOTE_DIR="${WEBDAV_URL}/${WEBDAV_PATH}"; else REMOTE_DIR="${WEBDAV_URL}"; fi
+
+          WEBDAV_PUBLIC_URL="$WEBDAV_URL"
+          case "$WEBDAV_PUBLIC_URL" in
+            */dav) WEBDAV_PUBLIC_URL="${WEBDAV_PUBLIC_URL%/dav}" ;;
+            */dav/) WEBDAV_PUBLIC_URL="${WEBDAV_PUBLIC_URL%/dav/}" ;;
+          esac
+          WEBDAV_PUBLIC_URL="${WEBDAV_PUBLIC_URL%/}"
+          echo "::add-mask::${WEBDAV_PUBLIC_URL}"
+          echo "WEBDAV_PUBLIC_URL=${WEBDAV_PUBLIC_URL}" >> $GITHUB_ENV
+
+          FILENAME="$(basename "$RELEASE_FILE")"
+          ENCODED_FILENAME="$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$FILENAME")"
+          REMOTE_FILE="${REMOTE_DIR}/${ENCODED_FILENAME}"
+          ISO_PATH="${{ github.workspace }}/output/${{ env.ISO_NAME }}"
+          ISO_ENCODED="$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "${{ env.ISO_NAME }}")"
+          ISO_REMOTE="${REMOTE_DIR}/${ISO_ENCODED}"
+
+          echo "Workflow 已运行: $(elapsed_since_run) 秒"
+          set +e
+          upload_one "$RELEASE_FILE" "$REMOTE_FILE" "固件"
+          CURL_RC=$?
+          set -e
+          if [ $CURL_RC -ne 0 ]; then
+            if [ $CURL_RC -eq 66 ]; then
+              echo "::error::WebDAV 固件上传因速率过慢/超时被中止"
+            else
+              echo "::error::WebDAV 固件上传失败，curl=$CURL_RC HTTP=$HTTP_CODE"
+            fi
+            exit $CURL_RC
+          fi
+
+          if [ -f "$ISO_PATH" ]; then
+            set +e
+            upload_one "$ISO_PATH" "$ISO_REMOTE" "ISO"
+            ISO_RC=$?
+            set -e
+            if [ $ISO_RC -ne 0 ]; then
+              if [ $ISO_RC -eq 66 ]; then
+                echo "::warning::WebDAV ISO 上传因速率过慢/超时被中止（固件已上传成功）"
+              else
+                echo "::warning::WebDAV ISO 上传失败，curl=$ISO_RC HTTP=$HTTP_CODE（固件已上传成功）"
+              fi
+            else
+              total_h=$(fmt_size "$TOTAL_BYTES"); done_h=$(fmt_size "$DONE_BYTES")
+              pct_total=$(( DONE_BYTES * 100 / (TOTAL_BYTES>0?TOTAL_BYTES:1) ))
+              echo "[TOTAL] ${pct_total}%  ${done_h} / ${total_h}"
+            fi
+          else
+            echo "[SKIP] 未找到 ISO 文件，跳过 ISO 上传"
+          fi
+          echo "[DONE] WebDAV 上传流程结束"
+
+      - name: Clean
+        if: steps.upload-webdav.outcome == 'success' && env.RELEASE_FILE != ''
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.TOKEN_OPENWRT }}
+        run: |
+          TAG_NAME="${{ env.date }}_${{matrix.target}}"
+          echo "Deleting release ${TAG_NAME} (WebDAV succeeded) ..."
+          gh release delete "${TAG_NAME}" -y --cleanup-tag --repo "${{ github.repository }}"
+
+      - name: WPush NOTICE
+        continue-on-error: true
+        if: env.WPUSH
+        env:
+          CHANGED_PACKAGES: ${{ needs.check.outputs.changed_packages }}
+        run: |
+          if [[ "${{ steps.compile.outcome }}" == "success" ]]; then
+            if [[ -n "${{ env.RELEASE_FILE }}" ]]; then
+              FILENAME=$(basename "${{ env.RELEASE_FILE }}")
+              FILESIZE=$(du -h "${{ env.RELEASE_FILE }}" | cut -f1)
+              ISO_FILENAME="${{ env.ISO_NAME }}"
+              ISO_FILESIZE="N/A"
+              [ -f "${{ github.workspace }}/output/${{ env.ISO_NAME }}" ] && \
+                ISO_FILESIZE=$(du -h "${{ github.workspace }}/output/${{ env.ISO_NAME }}" | cut -f1)
+            else
+              FILENAME="未生成固件文件"
+              FILESIZE="N/A"
+              ISO_FILENAME="N/A"
+              ISO_FILESIZE="N/A"
+            fi
+
+            if [[ "${{ steps.upload-webdav.outcome }}" == "success" ]]; then
+              UPLOAD_STATUS="WebDAV 上传成功"
+              PUBLIC_PREFIX="${WEBDAV_PUBLIC_URL:-${{ secrets.WEBDAV_URL }}}"
+              DOWNLOAD_LINK="${PUBLIC_PREFIX}${{ secrets.WEBDAV_PATH }}/${FILENAME}"
+              ISO_DOWNLOAD_LINK="${PUBLIC_PREFIX}${{ secrets.WEBDAV_PATH }}/${ISO_FILENAME}"
+            else
+              UPLOAD_STATUS="WebDAV 上传失败（已发布至 GitHub Release）"
+              DOWNLOAD_LINK="${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ env.date }}_${{ matrix.target }}"
+              ISO_DOWNLOAD_LINK="${DOWNLOAD_LINK}"
+            fi
+
+            cd openwrt
+            PLUGINS=$(grep -E '^CONFIG_PACKAGE_(luci-app-|luci-theme-|zerotier|aria2|openlist)=' .config \
+                      | grep '=y' | sed 's/CONFIG_PACKAGE_//;s/=y//' | head -n 10)
+            if [[ -n "$PLUGINS" ]]; then
+              PLUGIN_LIST=$(echo "$PLUGINS" | sed 's/^/- /')
+            else
+              PLUGIN_LIST="（未提取到已安装软件包列表）"
+            fi
+
+            CHANGED_PKGS_LIST="（本次无软件包变更）"
+            if [[ -n "${CHANGED_PACKAGES:-}" ]]; then
+              CHANGED_PKGS_LIST=$(echo "$CHANGED_PACKAGES" | tr ',' '\n' | sed 's/^/- /')
+            fi
+
+            TITLE="OpenWrt 编译成功"
+            MSG=$(printf '%s\n' \
+              "OpenWrt 编译完成" \
+              "" \
+              "设备：${{ matrix.target }}" \
+              "编译日期：${{ env.date2 }}" \
+              "固件文件：${FILENAME} (${FILESIZE})" \
+              "ISO 文件：${ISO_FILENAME} (${ISO_FILESIZE})" \
+              "上传状态：${UPLOAD_STATUS}" \
+              "" \
+              "固件下载：${DOWNLOAD_LINK}" \
+              "ISO 下载：${ISO_DOWNLOAD_LINK}" \
+              "" \
+              "变更的软件包：" \
+              "${CHANGED_PKGS_LIST}" \
+              "" \
+              "主要插件：" \
+              "${PLUGIN_LIST}")
+          else
+            TITLE="OpenWrt 编译失败"
+            MSG=$(printf '%s\n' \
+              "OpenWrt 编译失败" \
+              "" \
+              "设备：${{ matrix.target }}" \
+              "时间：${{ env.date2 }}" \
+              "日志：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}")
+          fi
+          TITLE="OpenWrt编译通知"
+          curl -X POST 'https://api.wpush.cn/api/v1/send' \
+            -d "apikey=${{ secrets.WPUSH }}" \
+            -d "title=${TITLE}" \
+            -d "content=${MSG}"
+
+      - name: Delete workflow runs
+        uses: GitRML/delete-workflow-runs@main
+        with:
+          token: ${{ secrets.TOKEN_OPENWRT }}
+          retain_days: 1
+          keep_minimum_runs: 1
