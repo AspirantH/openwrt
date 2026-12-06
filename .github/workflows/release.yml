@@ -14,10 +14,7 @@ on:
     types: [packages-updated]
 
 env:
-  REPO_TOKEN: ${{ secrets.TOKEN_OPENWRT }}
-  WECHAT_NOTICE: ${{ secrets.WECHAT_NOTICE }}
   WPUSH: ${{ secrets.WPUSH }}
-  TZ: Asia/Shanghai
 
 jobs:
   check:
@@ -118,10 +115,6 @@ jobs:
           echo "REPO_BRANCH=${REPO_BRANCH}" >> $GITHUB_ENV
           echo "CONFIG_FILE=${CONFIG_FILE}" >> $GITHUB_ENV
           echo "DIY_SH=${DIY_SH}" >> $GITHUB_ENV
-          echo "FREE_UP_DISK=${FREE_UP_DISK}" >> $GITHUB_ENV
-          echo "UPLOAD_BIN_DIR_FOR_ARTIFACT=${UPLOAD_BIN_DIR_FOR_ARTIFACT}" >> $GITHUB_ENV
-          echo "UPLOAD_FIRMWARE_FOR_ARTIFACT=${UPLOAD_FIRMWARE_FOR_ARTIFACT}" >> $GITHUB_ENV
-          echo "UPLOAD_FIRMWARE_FOR_RELEASE=${UPLOAD_FIRMWARE_FOR_RELEASE}" >> $GITHUB_ENV
           sed -i "1a REPO_TOKEN=${{ secrets.TOKEN_OPENWRT }}" ${{ github.workspace }}/devices/common/diy.sh
           sed -i "1a TARGET=${{matrix.target}}" ${{ github.workspace }}/devices/common/diy.sh
 
@@ -146,21 +139,18 @@ jobs:
           python3-setuptools rsync swig unzip zlib1g-dev file wget dwarves \
           llvm python3-pyelftools libpython3-dev aria2 jq qemu-utils ccache rename \
           libelf-dev device-tree-compiler libgmp3-dev libmpc-dev libfuse-dev \
-          xorriso mtools dosfstools p7zip-full nodejs npm
+          xorriso mtools dosfstools p7zip-full
           sudo -E apt-get -qq autoremove --purge
           sudo -E apt-get -qq clean
           sudo timedatectl set-timezone "Asia/Shanghai"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config --global user.name "github-actions[bot]"
-          echo "node: $(node -v)  npm: $(npm -v)"
 
       - name: Get current date
         id: date
         run: |
           echo "date=$(date +'%m/%d_%Y_%H/%M')" >> $GITHUB_ENV
           echo "date2=$(date +'%m/%d %Y')" >> $GITHUB_ENV
-          VERSION="$(echo "${{github.event.action}}" | grep -Eo " [0-9.]+" | sed -e 's/ //')" || true
-          [ "$VERSION" ] && echo "VERSION=$VERSION" >> $GITHUB_ENV || echo "VERSION=$(date +'%m.%d')" >> $GITHUB_ENV
 
           case "${{ github.event_name }}" in
             workflow_dispatch)   TRIGGER_SUFFIX="-manual" ;;
@@ -192,30 +182,6 @@ jobs:
 
       - name: Load custom configuration
         run: |
-          function git_clone_path() {
-            trap 'rm -rf "$tmpdir"' RETURN
-            branch="$1" rurl="$2" mv="$3"
-            [[ "$mv" != "mv" ]] && shift 2 || shift 3
-            rootdir="$PWD"
-            tmpdir="$(mktemp -d)" || exit 1
-            if [ ${#branch} -lt 10 ]; then
-            git clone -b "$branch" --depth 1 --filter=blob:none --sparse "$rurl" "$tmpdir"
-            cd "$tmpdir"
-            else
-            git clone --filter=blob:none --sparse "$rurl" "$tmpdir"
-            cd "$tmpdir"
-            git checkout $branch
-            fi
-            if [ "$?" != 0 ]; then
-              echo "error on $rurl"
-              exit 1
-            fi
-            git sparse-checkout init --cone
-            git sparse-checkout set $@
-            [[ "$mv" != "mv" ]] && cp -rn ./* $rootdir/ || mv -n $@/* $rootdir/$@/
-            cd $rootdir
-            }
-          export -f git_clone_path
           mkdir -p openwrt
           cp -rf devices/common/. openwrt/
           cp -rf devices/${{matrix.target}}/. openwrt/
@@ -386,7 +352,6 @@ jobs:
           cd openwrt
           sed -i '/define prepare_rootfs/a \	find $(1) -name "*-opkg" -delete' include/rootfs.mk
           echo -e "$(($(nproc)+1)) thread compile"
-          #make -j$(($(nproc)+1)) || { log=$(mktemp); make V=s &>$log; cat $log; exit 1; }
           make -j1 V=s
 
       - name: Organize files

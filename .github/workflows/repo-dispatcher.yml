@@ -8,12 +8,7 @@
 
 name: Repo Dispatcher
 
-on: 
-  # push: 
-  #   branches:
-  #     - master
-  #schedule:
-  #  - cron: 30 18 * * *
+on:
   workflow_dispatch:
     inputs:
       param:
@@ -22,7 +17,6 @@ on:
         default: ''
 
 env:
-  TOKEN_OPENWRT: ${{ secrets.TOKEN_OPENWRT }}
   TZ: Asia/Shanghai
 
 jobs:
@@ -41,15 +35,6 @@ jobs:
       with:
         workflow_id: all
         access_token: ${{ secrets.TOKEN_OPENWRT }}
-
-    - name: Load Settings.ini
-      run: |
-        source "${GITHUB_WORKSPACE}/devices/common/settings.ini"
-        if [ -f "devices/${{matrix.target}}/settings.ini" ]; then
-          source "${GITHUB_WORKSPACE}/devices/${{matrix.target}}/settings.ini"
-        fi
-        echo "REPO_URL=${REPO_URL}" >> $GITHUB_ENV
-        echo "REPO_BRANCH=${REPO_BRANCH}" >> $GITHUB_ENV
 
     - name: Trigger Packages Update
       continue-on-error: true
