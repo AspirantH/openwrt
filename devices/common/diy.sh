@@ -13,10 +13,10 @@ sed -i "s?git.openwrt.org/\(project\|feed\)?github.com/openwrt?g" feeds.conf.def
 ./scripts/feeds install -a -p AspirantH -f
 ./scripts/feeds install -a
 
-mkdir -p /tmp/decrypt
-7z x -p"${DB_PASS}" feeds/AspirantH/openlist/files/data.db -o/tmp/decrypt/
-cp /tmp/decrypt/data.db feeds/AspirantH/openlist/files/data.db
-rm -rf /tmp/decrypt
+# 上游 luci-mod-status 依赖了不存在的 luci-app-vantage，导致 rootfs 安装阶段失败
+if [ -f "feeds/AspirantH/luci-mod-status/Makefile" ]; then
+  sed -i 's/[[:space:]]*+luci-app-vantage//g' feeds/AspirantH/luci-mod-status/Makefile
+fi
 
 sed -i "s/192.168.1/10.0.0/" package/base-files/files/bin/config_generate
 
