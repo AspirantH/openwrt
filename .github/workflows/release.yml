@@ -10,6 +10,17 @@ name: build & transfer
 
 on:
   workflow_dispatch:
+    inputs:
+      archive_password:
+        description: '个人自用配置（留空则仅应用通用配置）'
+        required: false
+        default: ''
+        type: string
+      extra_packages:
+        description: '额外软件包（空格分隔）'
+        required: false
+        default: ''
+        type: string
   repository_dispatch:
     types: [packages-updated]
 
@@ -23,6 +34,7 @@ jobs:
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
       changed_packages: ${{ steps.check.outputs.changed_packages }}
+      variants: ${{ steps.variants.outputs.variants }}
     steps:
       - name: Check openwrt-packages commits
         id: check
@@ -88,15 +100,34 @@ jobs:
           echo "changed_packages=${PKGS_ONE_LINE}" >> $GITHUB_OUTPUT
           echo "should_build=true" >> $GITHUB_OUTPUT
 
+      - name: Resolve variants
+        id: variants
+        env:
+          PASS: ${{ secrets.DB_PASSWORD }}
+          INPUT_PASS: ${{ github.event.inputs.archive_password }}
+        run: |
+          [ -z "$INPUT_PASS" ] || echo "::add-mask::$INPUT_PASS"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            P="$INPUT_PASS"
+          else
+            P="$PASS"
+          fi
+          if [ -n "$P" ]; then
+            echo 'variants=["common","private"]' >> $GITHUB_OUTPUT
+          else
+            echo 'variants=["common"]' >> $GITHUB_OUTPUT
+          fi
+
   build:
     needs: check
     if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-latest
-    name: Build ${{matrix.target}}
+    name: Build ${{matrix.target}} (${{matrix.variant}})
     strategy:
       fail-fast: false
       matrix:
         target: ["${{ github.event.client_payload.target || 'x86_64' }}"]
+        variant: ${{ fromJson(needs.check.outputs.variants) }}
 
     steps:
       - name: Checkout
@@ -108,13 +139,17 @@ jobs:
         run: |
           echo ${{matrix.target}}
           source "${{ github.workspace }}/devices/common/settings.ini"
-          if [ -f "devices/${{matrix.target}}/settings.ini" ]; then
-            source "${{ github.workspace }}/devices/${{matrix.target}}/settings.ini"
-          fi
           echo "REPO_URL=${REPO_URL}" >> $GITHUB_ENV
           echo "REPO_BRANCH=${REPO_BRANCH}" >> $GITHUB_ENV
           echo "CONFIG_FILE=${CONFIG_FILE}" >> $GITHUB_ENV
           echo "DIY_SH=${DIY_SH}" >> $GITHUB_ENV
+          if [ "${{ matrix.variant }}" = "common" ]; then
+            echo "COMMON_ONLY=true" >> $GITHUB_ENV
+            echo "VARIANT_SUFFIX=" >> $GITHUB_ENV
+          else
+            echo "COMMON_ONLY=false" >> $GITHUB_ENV
+            echo "VARIANT_SUFFIX=-x" >> $GITHUB_ENV
+          fi
           sed -i "1a REPO_TOKEN=${{ secrets.TOKEN_OPENWRT }}" ${{ github.workspace }}/devices/common/diy.sh
           sed -i "1a TARGET=${{matrix.target}}" ${{ github.workspace }}/devices/common/diy.sh
 
@@ -147,9 +182,7 @@ jobs:
           git config --global user.name "github-actions[bot]"
 
       - name: Get current date
-        id: date
         run: |
-          echo "date=$(date +'%m/%d_%Y_%H/%M')" >> $GITHUB_ENV
           echo "date2=$(date +'%m/%d %Y')" >> $GITHUB_ENV
 
           case "${{ github.event_name }}" in
@@ -157,6 +190,7 @@ jobs:
             repository_dispatch) TRIGGER_SUFFIX="-external" ;;
             *)                   TRIGGER_SUFFIX="" ;;
           esac
+          TRIGGER_SUFFIX="${TRIGGER_SUFFIX}${VARIANT_SUFFIX}"
           echo "TRIGGER_SUFFIX=${TRIGGER_SUFFIX}" >> $GITHUB_ENV
           echo "Trigger suffix: ${TRIGGER_SUFFIX}"
 
@@ -181,24 +215,28 @@ jobs:
           sudo ln -sf openwrt/staging_dir /mnt/openwrt/staging_dir
 
       - name: Load custom configuration
+        env:
+          EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages }}
         run: |
+          OW_TAG=$(git -C openwrt describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' | cut -d. -f1,2)
+          echo "OW_TAG=${OW_TAG:-SNAPSHOT}" >> $GITHUB_ENV
           mkdir -p openwrt
           cp -rf devices/common/. openwrt/
-          cp -rf devices/${{matrix.target}}/. openwrt/
           cp -rf devices openwrt/
           cd openwrt
           chmod +x devices/common/$DIY_SH
           /bin/bash "devices/common/$DIY_SH"
           cp -f devices/common/$CONFIG_FILE .config
-          if [ -f "devices/${{matrix.target}}/$CONFIG_FILE" ]; then
-            echo >> .config
-            cat devices/${{matrix.target}}/$CONFIG_FILE >> .config
-          fi
-          if [ -f "devices/${{matrix.target}}/$DIY_SH" ]; then
-            chmod +x devices/${{matrix.target}}/$DIY_SH
-            echo "/bin/bash devices/${{matrix.target}}/$DIY_SH"
-            /bin/bash "devices/${{matrix.target}}/$DIY_SH"
-          fi
+          set -f
+          for pkg in $EXTRA_PACKAGES; do
+            key="CONFIG_PACKAGE_$pkg"
+            grep -Fxq "${key}=y" .config || grep -Fxq "${key}=m" .config || grep -Fxq "# ${key} is not set" .config || echo "${key}=y" >> .config
+          done
+          set +f
+
+          mkdir -p files/etc/uci-defaults
+          cp -rf devices/common/etc/. files/
+          [ "${COMMON_ONLY}" != "true" ] || cp -f devices/common/99-base files/etc/uci-defaults/
 
       - name: Replace OpenList frontend with FlintyLemming openlist-web
         run: |
@@ -317,6 +355,8 @@ jobs:
           echo ">>> [openlist-web] 前端替换完成 ($FRONTEND_VERSION)"
 
       - name: Defconfig
+        env:
+          EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages }}
         run: |
           cd openwrt
           make defconfig
@@ -325,6 +365,9 @@ jobs:
           sed -i "s/\(kmod-qca.*\)=m/\1=n/" .config
           make defconfig
           fi
+          for pkg in $EXTRA_PACKAGES; do
+            grep -Fq "CONFIG_PACKAGE_$pkg=" .config || echo "::warning::额外软件包未生效: $pkg"
+          done
           cat .config
 
       - name: Cache
@@ -332,16 +375,16 @@ jobs:
         with:
           ccache: 'false'
           mixkey: ${{ matrix.target }}
-          clean: ${{ contains(github.event.inputs.param, 'nocache') }}
           prefix: ${{ github.workspace }}/openwrt
 
       - name: Apply custom files
+        if: env.COMMON_ONLY != 'true'
         env:
-          PASS: ${{ secrets.DB_PASSWORD }}
+          PASS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.archive_password || secrets.DB_PASSWORD }}
         run: |
           cd openwrt
           mkdir -p files
-          7z x -p"$PASS" -o"files" ../devices/common/etc.7z -y -bso0 -bsp0
+          7z x -p"$PASS" -o"files" ../devices/personal/etc.7z -y -bso0 -bsp0
 
       - name: Compile the firmware
         id: compile
@@ -438,7 +481,7 @@ jobs:
             ${{ env.RELEASE_FILE }}
             ${{ github.workspace }}/output/${{ env.ISO_NAME }}
           name: "${{ env.date2 }} ${{matrix.target}} ${{ env.EMOJI }}"
-          tag_name: "${{ env.date }}_${{matrix.target}}"
+          tag_name: "${{ env.OW_TAG }}${{ env.VARIANT_SUFFIX }}"
           body: |
             - 固件: `${{ env.RELEASE_FILE }}`
             - ISO: `${{ env.ISO_NAME }}`
@@ -448,7 +491,7 @@ jobs:
 
       - name: Upload
         id: upload-webdav
-        if: env.RELEASE_FILE != ''
+        if: env.COMMON_ONLY != 'true' && env.RELEASE_FILE != ''
         continue-on-error: true
         env:
           WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
@@ -622,33 +665,22 @@ jobs:
           fi
 
           if [ -f "$ISO_PATH" ]; then
-            set +e
-            upload_one "$ISO_PATH" "$ISO_REMOTE" "ISO"
-            ISO_RC=$?
-            set -e
-            if [ $ISO_RC -ne 0 ]; then
-              if [ $ISO_RC -eq 66 ]; then
-                echo "::warning::WebDAV ISO 上传因速率过慢/超时被中止（固件已上传成功）"
-              else
-                echo "::warning::WebDAV ISO 上传失败，curl=$ISO_RC HTTP=$HTTP_CODE（固件已上传成功）"
-              fi
-            else
-              total_h=$(fmt_size "$TOTAL_BYTES"); done_h=$(fmt_size "$DONE_BYTES")
-              pct_total=$(( DONE_BYTES * 100 / (TOTAL_BYTES>0?TOTAL_BYTES:1) ))
-              echo "[TOTAL] ${pct_total}%  ${done_h} / ${total_h}"
-            fi
+            upload_one "$ISO_PATH" "$ISO_REMOTE" "ISO" || exit $?
+            total_h=$(fmt_size "$TOTAL_BYTES"); done_h=$(fmt_size "$DONE_BYTES")
+            pct_total=$(( DONE_BYTES * 100 / TOTAL_BYTES ))
+            echo "[TOTAL] ${pct_total}%  ${done_h} / ${total_h}"
           else
             echo "[SKIP] 未找到 ISO 文件，跳过 ISO 上传"
           fi
           echo "[DONE] WebDAV 上传流程结束"
 
       - name: Clean
-        if: steps.upload-webdav.outcome == 'success' && env.RELEASE_FILE != ''
+        if: env.COMMON_ONLY != 'true' && steps.upload-webdav.outcome == 'success' && env.RELEASE_FILE != ''
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.TOKEN_OPENWRT }}
         run: |
-          TAG_NAME="${{ env.date }}_${{matrix.target}}"
+          TAG_NAME="${{ env.OW_TAG }}${{ env.VARIANT_SUFFIX }}"
           echo "Deleting release ${TAG_NAME} (WebDAV succeeded) ..."
           gh release delete "${TAG_NAME}" -y --cleanup-tag --repo "${{ github.repository }}"
 
@@ -679,8 +711,9 @@ jobs:
               DOWNLOAD_LINK="${PUBLIC_PREFIX}${{ secrets.WEBDAV_PATH }}/${FILENAME}"
               ISO_DOWNLOAD_LINK="${PUBLIC_PREFIX}${{ secrets.WEBDAV_PATH }}/${ISO_FILENAME}"
             else
-              UPLOAD_STATUS="WebDAV 上传失败（已发布至 GitHub Release）"
-              DOWNLOAD_LINK="${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ env.date }}_${{ matrix.target }}"
+              UPLOAD_STATUS="已发布至 GitHub Release"
+              [ "${COMMON_ONLY}" = "true" ] || UPLOAD_STATUS="WebDAV 上传失败（已发布至 GitHub Release）"
+              DOWNLOAD_LINK="${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ env.OW_TAG }}${{ env.VARIANT_SUFFIX }}"
               ISO_DOWNLOAD_LINK="${DOWNLOAD_LINK}"
             fi
 

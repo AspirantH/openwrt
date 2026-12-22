@@ -1,0 +1,23 @@
+#!/bin/sh
+
+wan_dev=eth0
+lan_ports=""
+for dev in /sys/class/net/eth[0-9]*; do
+    name=${dev##*/}
+    [ "$name" = "$wan_dev" ] || lan_ports="$lan_ports $name"
+done
+set -- $lan_ports; lan_ports="$*"
+
+br_sec=$(uci show network | sed -n 's/^\(network\.[^.]*\)=device$/\1/p' | while read s; do
+    [ "$(uci -q get "${s}.name")" = "br-lan" ] && { echo "$s"; break; }
+done)
+
+uci -q set network.lan.ipaddr='10.0.0.1'
+uci -q set network.lan.netmask='255.255.255.0'
+uci -q delete "${br_sec}.ports"
+for p in $lan_ports; do uci add_list "${br_sec}.ports=$p"; done
+uci -q set network.wan.device="$wan_dev"
+uci -q set network.wan6.proto='none'
+uci -q set network.wan6.device="$wan_dev"
+uci commit network
+exit 0
