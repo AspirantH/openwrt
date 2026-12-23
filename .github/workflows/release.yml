@@ -439,7 +439,7 @@ jobs:
         uses: stupidloud/cachewrtbuild@main
         with:
           ccache: 'false'
-          mixkey: ${{ matrix.target }}-${{ matrix.variant }}
+          mixkey: ${{ matrix.target }}
           prefix: ${{ github.workspace }}/openwrt
 
       - name: Apply custom files
