@@ -125,6 +125,7 @@ jobs:
     name: Build ${{matrix.target}} (${{matrix.variant}})
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         target: ["${{ github.event.client_payload.target || 'x86_64' }}"]
         variant: ${{ fromJson(needs.check.outputs.variants) }}
@@ -375,7 +376,7 @@ jobs:
         uses: stupidloud/cachewrtbuild@main
         with:
           ccache: 'false'
-          mixkey: ${{ matrix.target }}
+          mixkey: ${{ matrix.target }}-${{ matrix.variant }}
           prefix: ${{ github.workspace }}/openwrt
 
       - name: Apply custom files
@@ -396,7 +397,7 @@ jobs:
           cd openwrt
           sed -i '/define prepare_rootfs/a \	find $(1) -name "*-opkg" -delete' include/rootfs.mk
 
-          THREADS=$(($(nproc)+1))
+          THREADS=$(nproc)
           echo "🚀 开始多线程编译 (${THREADS} 线程)..."
 
           BUILD_STATUS=0
