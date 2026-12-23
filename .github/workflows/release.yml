@@ -34,6 +34,14 @@ on:
         options:
           - main
           - latest
+      package_manager:
+        description: '软件包管理器（仅本次构建生效）'
+        required: false
+        default: 'opkg'
+        type: choice
+        options:
+          - opkg
+          - apk
   repository_dispatch:
     types: [packages-updated]
 
@@ -246,6 +254,7 @@ jobs:
         env:
           EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages }}
           ROOTFS_GB: ${{ github.event.inputs.rootfs_gb }}
+          PKG_MANAGER: ${{ github.event.inputs.package_manager }}
         run: |
           OW_TAG=$(git -C openwrt describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*' 2>/dev/null | sed 's/^v//')
           [ "${{ env.REPO_BRANCH }}" = "main" ] && OW_TAG=$(echo "$OW_TAG" | cut -d. -f1,2)
@@ -285,6 +294,17 @@ jobs:
           mkdir -p files/etc/uci-defaults
           cp -rf devices/common/etc/. files/
           [ "${COMMON_ONLY}" != "true" ] || cp -f devices/common/99-base files/etc/uci-defaults/
+          case "$PKG_MANAGER" in
+            apk)  APK=y; IPKG=n; rm -rf files/etc/opkg ;;
+            opkg) APK=n; IPKG=y ;;
+            *)    APK=""; IPKG="" ;;
+          esac
+          [ -z "$APK" ] || {
+            sed -i -e "/^CONFIG_USE_APK=/c\CONFIG_USE_APK=$APK" \
+                   -e "/^CONFIG_PACKAGE_luci-lib-ipkg=/c\CONFIG_PACKAGE_luci-lib-ipkg=$IPKG" \
+                   -e '/^# CONFIG_PACKAGE_luci-lib-ipkg is not set/d' .config
+            grep -q '^CONFIG_PACKAGE_luci-lib-ipkg=' .config || echo "CONFIG_PACKAGE_luci-lib-ipkg=$IPKG" >> .config
+          }
 
       - name: Persist custom config
         if: matrix.variant == 'common' && (env.CONFIG_UPDATED == 'true' || env.SETTINGS_UPDATED == 'true')
