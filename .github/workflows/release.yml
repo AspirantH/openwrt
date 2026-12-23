@@ -270,6 +270,7 @@ jobs:
             ' "$CFG" > "$CFG.tmp" && mv "$CFG.tmp" "$CFG"
           done
           set +f
+          [[ "$ROOTFS_GB" =~ ^[0-9]+$ ]] && sed -i "s/^CONFIG_TARGET_ROOTFS_PARTSIZE=.*/CONFIG_TARGET_ROOTFS_PARTSIZE=$((ROOTFS_GB * 1024))/" "$CFG"
           cmp -s "$CFG" "$CFG.bak" || echo "CONFIG_UPDATED=true" >> $GITHUB_ENV
           rm -f "$CFG.bak"
 
@@ -280,7 +281,6 @@ jobs:
           chmod +x devices/common/$DIY_SH
           /bin/bash "devices/common/$DIY_SH"
           cp -f devices/common/$CONFIG_FILE .config
-          [[ "$ROOTFS_GB" =~ ^[0-9]+$ ]] && sed -i "s/^CONFIG_TARGET_ROOTFS_PARTSIZE=.*/CONFIG_TARGET_ROOTFS_PARTSIZE=$((ROOTFS_GB * 1024))/" .config
 
           mkdir -p files/etc/uci-defaults
           cp -rf devices/common/etc/. files/
