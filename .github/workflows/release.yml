@@ -452,6 +452,7 @@ jobs:
               *)   key="CONFIG_PACKAGE_$token"; grep -Fxq "${key}=y" .config || grep -Fxq "${key}=m" .config || echo "::warning::额外软件包未生效: $token" ;;
             esac
           done
+          grep -q '^CONFIG_USE_APK=y' .config && echo 'PKG_TAG=apk' >> $GITHUB_ENV || echo 'PKG_TAG=opkg' >> $GITHUB_ENV
           cat .config
 
       - name: Cache
@@ -478,7 +479,7 @@ jobs:
           set -o pipefail
           df -hT
           cd openwrt
-          sed -i '/define prepare_rootfs/a \	find $(1) -name "*-opkg" -delete' include/rootfs.mk
+          [ "${PKG_TAG}" = "opkg" ] && sed -i '/$(call mklibs,$(1))/a \	find $(1) -name "*-opkg" -delete' include/rootfs.mk
 
           THREADS=$(nproc)
           echo "🚀 开始多线程编译 (${THREADS} 线程)..."
@@ -581,7 +582,7 @@ jobs:
             exit 1
           fi
           build_date=$(date +%Y%m%d)
-          release_name="${build_date}-openwrt${TRIGGER_SUFFIX}-x86-64-generic-squashfs-combined-efi.img.gz"
+          release_name="${build_date}-openwrt${TRIGGER_SUFFIX}-${PKG_TAG}-x86-64-generic-squashfs-combined-efi.img.gz"
           cp "$firmware_file" "$release_name"
           echo "RELEASE_FILE=$(pwd)/$release_name" >> $GITHUB_ENV
           echo "RELEASE_DIR=$(pwd)" >> $GITHUB_ENV
@@ -609,7 +610,7 @@ jobs:
 
           DATE_PREFIX=$(echo "$GZ_FILE" | grep -oE '^[0-9]{8}')
           [ -z "$DATE_PREFIX" ] && DATE_PREFIX=$(date +%Y%m%d)
-          ISO_NAME="${DATE_PREFIX}-openwrt${TRIGGER_SUFFIX}-x86-64-generic-squashfs-combined-efi.iso"
+          ISO_NAME="${DATE_PREFIX}-openwrt${TRIGGER_SUFFIX}-${PKG_TAG}-x86-64-generic-squashfs-combined-efi.iso"
           echo "ISO_NAME=$ISO_NAME" >> $GITHUB_ENV
           echo "ISO_DATE=$DATE_PREFIX" >> $GITHUB_ENV
           echo "ISO 文件名: $ISO_NAME"
