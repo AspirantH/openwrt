@@ -17,7 +17,7 @@ on:
         default: ''
         type: string
       extra_packages:
-        description: '额外软件包（空格分隔）'
+        description: '软件包调整（空格分隔，-包名表示移除）'
         required: false
         default: ''
         type: string
@@ -227,6 +227,29 @@ jobs:
         run: |
           OW_TAG=$(git -C openwrt describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' | cut -d. -f1,2)
           echo "OW_TAG=${OW_TAG:-SNAPSHOT}" >> $GITHUB_ENV
+
+          CFG="${{ github.workspace }}/devices/common/$CONFIG_FILE"
+          cp -f "$CFG" "$CFG.bak"
+          set -f
+          for token in $EXTRA_PACKAGES; do
+            case "$token" in
+              -?*) key="CONFIG_PACKAGE_${token#-}"; val=n ;;
+              -*)  continue ;;
+              *)   key="CONFIG_PACKAGE_$token"; val=y ;;
+            esac
+            awk -v k="$key" -v v="$val" '
+              $0 == k"=y" || $0 == k"=m" || $0 == k"=n" || $0 == "# "k" is not set" {
+                if (!done) { print k"="v; done=1 }
+                next
+              }
+              { print }
+              END { if (!done) print k"="v }
+            ' "$CFG" > "$CFG.tmp" && mv "$CFG.tmp" "$CFG"
+          done
+          set +f
+          cmp -s "$CFG" "$CFG.bak" || echo "CONFIG_UPDATED=true" >> $GITHUB_ENV
+          rm -f "$CFG.bak"
+
           mkdir -p openwrt
           cp -rf devices/common/. openwrt/
           cp -rf devices openwrt/
@@ -235,16 +258,20 @@ jobs:
           /bin/bash "devices/common/$DIY_SH"
           cp -f devices/common/$CONFIG_FILE .config
           [[ "$ROOTFS_GB" =~ ^[0-9]+$ ]] && sed -i "s/^CONFIG_TARGET_ROOTFS_PARTSIZE=.*/CONFIG_TARGET_ROOTFS_PARTSIZE=$((ROOTFS_GB * 1024))/" .config
-          set -f
-          for pkg in $EXTRA_PACKAGES; do
-            key="CONFIG_PACKAGE_$pkg"
-            grep -Fxq "${key}=y" .config || grep -Fxq "${key}=m" .config || grep -Fxq "# ${key} is not set" .config || echo "${key}=y" >> .config
-          done
-          set +f
 
           mkdir -p files/etc/uci-defaults
           cp -rf devices/common/etc/. files/
           [ "${COMMON_ONLY}" != "true" ] || cp -f devices/common/99-base files/etc/uci-defaults/
+
+      - name: Persist custom config
+        if: matrix.variant == 'common' && env.CONFIG_UPDATED == 'true'
+        run: |
+          cd "${{ github.workspace }}"
+          git add devices/common/.config
+          git diff --cached --quiet || {
+            git commit -m "ci: sync manual package selection"
+            git push origin HEAD:${{ github.ref_name }}
+          }
 
       - name: Replace OpenList frontend with FlintyLemming openlist-web
         run: |
