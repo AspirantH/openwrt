@@ -126,7 +126,7 @@ jobs:
             P="$PASS"
           fi
           if [ -n "$P" ]; then
-            echo 'variants=["private","common"]' >> $GITHUB_OUTPUT
+            echo 'variants=["personal","common"]' >> $GITHUB_OUTPUT
           else
             echo 'variants=["common"]' >> $GITHUB_OUTPUT
           fi
@@ -177,7 +177,7 @@ jobs:
             echo "VARIANT_SUFFIX=" >> $GITHUB_ENV
           else
             echo "COMMON_ONLY=false" >> $GITHUB_ENV
-            echo "VARIANT_SUFFIX=-x" >> $GITHUB_ENV
+            echo "VARIANT_SUFFIX=-personal" >> $GITHUB_ENV
           fi
           echo "REPO_TOKEN=${{ secrets.TOKEN_OPENWRT }}" >> $GITHUB_ENV
 
