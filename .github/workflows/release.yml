@@ -53,7 +53,6 @@ jobs:
     runs-on: ubuntu-latest
     name: Check upstream updates
     outputs:
-      should_build: ${{ steps.check.outputs.should_build }}
       changed_packages: ${{ steps.check.outputs.changed_packages }}
       variants: ${{ steps.variants.outputs.variants }}
     steps:
@@ -65,13 +64,6 @@ jobs:
 
           latest_sha=$(echo "$COMMITS_JSON" | jq -r '.[0].sha // empty')
           prev_sha=$(echo "$COMMITS_JSON"   | jq -r '.[1].sha // empty')
-
-          if [ -z "$latest_sha" ] || [ "$latest_sha" == "null" ]; then
-            echo "Failed to fetch latest SHA, forcing build."
-            echo "should_build=true" >> $GITHUB_OUTPUT
-            echo "changed_packages=" >> $GITHUB_OUTPUT
-            exit 0
-          fi
           echo "latest_sha=$latest_sha"
           echo "prev_sha=$prev_sha"
 
@@ -119,7 +111,6 @@ jobs:
 
           PKGS_ONE_LINE=$(printf '%s' "$CHANGED_PACKAGES" | tr '\n' ',' | sed 's/,$//')
           echo "changed_packages=${PKGS_ONE_LINE}" >> $GITHUB_OUTPUT
-          echo "should_build=true" >> $GITHUB_OUTPUT
 
       - name: Resolve variants
         id: variants
@@ -141,7 +132,6 @@ jobs:
 
   build:
     needs: check
-    if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     name: Build ${{matrix.target}} (${{matrix.variant}})
     strategy:
@@ -233,14 +223,7 @@ jobs:
       - name: Clone source code
         run: |
           set -x
-          REPO_BRANCH="${{ env.REPO_BRANCH }}"
-          if [[ ${#REPO_BRANCH} -lt 10 ]]; then
-              git clone $REPO_URL -b ${REPO_BRANCH} openwrt
-          else
-              git clone $REPO_URL openwrt
-              cd openwrt
-              git checkout ${REPO_BRANCH}
-          fi
+          git clone "$REPO_URL" -b "${{ env.REPO_BRANCH }}" openwrt
 
       - name: Free up disk space
         env:
@@ -284,7 +267,6 @@ jobs:
           rm -f "$CFG.bak"
 
           mkdir -p openwrt
-          cp -rf devices/common/. openwrt/
           cp -rf devices openwrt/
           cd openwrt
           chmod +x devices/common/$DIY_SH
@@ -295,7 +277,7 @@ jobs:
           cp -rf devices/common/etc/. files/
           [ "${COMMON_ONLY}" != "true" ] || cp -f devices/common/99-base files/etc/uci-defaults/
           case "$PKG_MANAGER" in
-            apk)  APK=y; IPKG=n; rm -rf files/etc/opkg ;;
+            apk)  APK=y; IPKG=n; rm -rf files/etc/opkg; sed -i 's/ luci-lib-ipkg / /' include/target.mk ;;
             opkg) APK=n; IPKG=y ;;
             *)    APK=""; IPKG="" ;;
           esac
@@ -460,7 +442,7 @@ jobs:
         uses: stupidloud/cachewrtbuild@main
         with:
           ccache: 'false'
-          mixkey: ${{ matrix.target }}
+          mixkey: ${{ matrix.target }}-${{ env.REPO_BRANCH }}-${{ env.PKG_TAG }}
           prefix: ${{ github.workspace }}/openwrt
 
       - name: Apply custom files
@@ -470,7 +452,7 @@ jobs:
         run: |
           cd openwrt
           mkdir -p files
-          7z x -p"$PASS" -o"files" ../devices/personal/etc.7z -y -bso0 -bsp0
+          7z x -p"$PASS" -o"files" ../devices/personal/etc.7z -y
 
       - name: Compile the firmware
         id: compile
@@ -497,19 +479,9 @@ jobs:
             echo "::endgroup::"
           fi
 
-          # 无论成功或失败，在上传缓存前先清理冗余大文件
+          # 清理冗余大文件
           rm -rf staging_dir/toolchain-*/bin/*openwrt-linux-musl-lto-dump
           rm -rf staging_dir/toolchain-*/initial
-
-          # 检查工具链是否已完整编译，防止工具链半成品污染后续缓存
-          if find staging_dir -maxdepth 3 -name ".toolchain_compile" 2>/dev/null | grep -q . \
-             || [ "${{ steps.cache.outputs.hit }}" = "true" ] \
-             || [ -d ".ccache" ]; then
-            echo "SAVE_CACHE=true" >> "$GITHUB_ENV"
-            echo "✅ 检测到完整工具链/有效缓存，任务收尾时将自动上传缓存。"
-          else
-            echo "::warning::工具链尚未编译完成，跳过本次缓存上传以避免污染下次构建。"
-          fi
 
           if [ "$BUILD_STATUS" -ne 0 ]; then
             sed -E 's/\x1B\[[0-9;]*[a-zA-Z]//g' "$LOG_FILE" > "$CLEAN_LOG"
@@ -568,10 +540,7 @@ jobs:
         id: organize
         continue-on-error: true
         run: |
-          shopt -s extglob
           cd openwrt/bin/targets/*/*/
-          cp $GITHUB_WORKSPACE/openwrt/.config ${{matrix.target}}.config || true
-          cp $GITHUB_WORKSPACE/openwrt/build_dir/target-*/linux-*/linux-*/.config ${{matrix.target}}_kernel.config || true
           Emoji=("🎉" "🤞" "✨" "🎁" "🎈" "🎄" "🎨" "💋" "🍓" "🍕" "🍉" "💐" "🌴" "🚀" "🛸" "🗽" "⛅" "🌈" "🔥" "⛄" "🐶" "🏅" "🦄" "🐤")
           EMOJI=$(printf "%s\n" "${Emoji[@]}" | shuf -n 1)
           echo "EMOJI=${EMOJI}" >> $GITHUB_ENV
@@ -585,8 +554,8 @@ jobs:
           release_name="${build_date}-openwrt${TRIGGER_SUFFIX}-${PKG_TAG}-x86-64-generic-squashfs-combined-efi.img.gz"
           cp "$firmware_file" "$release_name"
           echo "RELEASE_FILE=$(pwd)/$release_name" >> $GITHUB_ENV
+          echo "RELEASE_FILENAME=$release_name" >> $GITHUB_ENV
           echo "RELEASE_DIR=$(pwd)" >> $GITHUB_ENV
-          echo "BUILD_DATE=$build_date" >> $GITHUB_ENV
 
       - name: Prepare ISO generation
         id: prepare-iso
@@ -612,7 +581,6 @@ jobs:
           [ -z "$DATE_PREFIX" ] && DATE_PREFIX=$(date +%Y%m%d)
           ISO_NAME="${DATE_PREFIX}-openwrt${TRIGGER_SUFFIX}-${PKG_TAG}-x86-64-generic-squashfs-combined-efi.iso"
           echo "ISO_NAME=$ISO_NAME" >> $GITHUB_ENV
-          echo "ISO_DATE=$DATE_PREFIX" >> $GITHUB_ENV
           echo "ISO 文件名: $ISO_NAME"
 
       - name: Build ISO
@@ -650,7 +618,7 @@ jobs:
           name: "${{ env.date2 }} ${{matrix.target}} ${{ env.EMOJI }}"
           tag_name: "${{ env.OW_TAG }}${{ env.VARIANT_SUFFIX }}"
           body: |
-            - 固件: `${{ env.RELEASE_FILE }}`
+            - 固件: `${{ env.RELEASE_FILENAME }}`
             - ISO: `${{ env.ISO_NAME }}`
           draft: false
           prerelease: false
@@ -799,7 +767,8 @@ jobs:
 
           WEBDAV_URL="${WEBDAV_URL%/}"
           WEBDAV_PATH="${WEBDAV_PATH#/}"; WEBDAV_PATH="${WEBDAV_PATH%/}"
-          if [ -n "$WEBDAV_PATH" ]; then REMOTE_DIR="${WEBDAV_URL}/${WEBDAV_PATH}"; else REMOTE_DIR="${WEBDAV_URL}"; fi
+          echo "WEBDAV_SUBDIR=${WEBDAV_PATH:+$WEBDAV_PATH/}" >> $GITHUB_ENV
+          REMOTE_DIR="${WEBDAV_URL}/${WEBDAV_PATH}"
 
           WEBDAV_PUBLIC_URL="$WEBDAV_URL"
           case "$WEBDAV_PUBLIC_URL" in
@@ -812,10 +781,10 @@ jobs:
 
           FILENAME="$(basename "$RELEASE_FILE")"
           ENCODED_FILENAME="$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$FILENAME")"
-          REMOTE_FILE="${REMOTE_DIR}/${ENCODED_FILENAME}"
+          REMOTE_FILE="${REMOTE_DIR%/}/${ENCODED_FILENAME}"
           ISO_PATH="${{ github.workspace }}/output/${{ env.ISO_NAME }}"
           ISO_ENCODED="$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "${{ env.ISO_NAME }}")"
-          ISO_REMOTE="${REMOTE_DIR}/${ISO_ENCODED}"
+          ISO_REMOTE="${REMOTE_DIR%/}/${ISO_ENCODED}"
 
           echo "Workflow 已运行: $(elapsed_since_run) 秒"
           set +e
@@ -857,26 +826,20 @@ jobs:
         env:
           CHANGED_PACKAGES: ${{ needs.check.outputs.changed_packages }}
         run: |
-          if [[ "${{ steps.compile.outcome }}" == "success" ]]; then
-            if [[ -n "${{ env.RELEASE_FILE }}" ]]; then
-              FILENAME=$(basename "${{ env.RELEASE_FILE }}")
-              FILESIZE=$(du -h "${{ env.RELEASE_FILE }}" | cut -f1)
-              ISO_FILENAME="${{ env.ISO_NAME }}"
-              ISO_FILESIZE="N/A"
-              [ -f "${{ github.workspace }}/output/${{ env.ISO_NAME }}" ] && \
-                ISO_FILESIZE=$(du -h "${{ github.workspace }}/output/${{ env.ISO_NAME }}" | cut -f1)
-            else
-              FILENAME="未生成固件文件"
-              FILESIZE="N/A"
-              ISO_FILENAME="N/A"
-              ISO_FILESIZE="N/A"
-            fi
+          if [[ "${{ steps.compile.outcome }}" == "success" && -n "${{ env.RELEASE_FILE }}" ]]; then
+            FILENAME=$(basename "${{ env.RELEASE_FILE }}")
+            FILESIZE=$(du -h "${{ env.RELEASE_FILE }}" | cut -f1)
+            ISO_FILENAME="${{ env.ISO_NAME }}"
+            ISO_FILESIZE="N/A"
+            [ -f "${{ github.workspace }}/output/${{ env.ISO_NAME }}" ] && \
+              ISO_FILESIZE=$(du -h "${{ github.workspace }}/output/${{ env.ISO_NAME }}" | cut -f1)
 
             if [[ "${{ steps.upload-webdav.outcome }}" == "success" ]]; then
               UPLOAD_STATUS="WebDAV 上传成功"
               PUBLIC_PREFIX="${WEBDAV_PUBLIC_URL:-${{ secrets.WEBDAV_URL }}}"
-              DOWNLOAD_LINK="${PUBLIC_PREFIX}${{ secrets.WEBDAV_PATH }}/${FILENAME}"
-              ISO_DOWNLOAD_LINK="${PUBLIC_PREFIX}${{ secrets.WEBDAV_PATH }}/${ISO_FILENAME}"
+              DL_NAME=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$FILENAME")
+              DOWNLOAD_LINK="${PUBLIC_PREFIX}/${{ env.WEBDAV_SUBDIR }}${DL_NAME}"
+              ISO_DOWNLOAD_LINK="${PUBLIC_PREFIX}/${{ env.WEBDAV_SUBDIR }}${ISO_FILENAME}"
             else
               UPLOAD_STATUS="已发布至 GitHub Release"
               [ "${COMMON_ONLY}" = "true" ] || UPLOAD_STATUS="WebDAV 上传失败（已发布至 GitHub Release）"
@@ -898,7 +861,6 @@ jobs:
               CHANGED_PKGS_LIST=$(echo "$CHANGED_PACKAGES" | tr ',' '\n' | sed 's/^/- /')
             fi
 
-            TITLE="OpenWrt 编译成功"
             MSG=$(printf '%s\n' \
               "OpenWrt 编译完成" \
               "" \
@@ -917,7 +879,6 @@ jobs:
               "主要插件：" \
               "${PLUGIN_LIST}")
           else
-            TITLE="OpenWrt 编译失败"
             MSG=$(printf '%s\n' \
               "OpenWrt 编译失败" \
               "" \
@@ -925,10 +886,9 @@ jobs:
               "时间：${{ env.date2 }}" \
               "日志：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}")
           fi
-          TITLE="OpenWrt编译通知"
           curl -X POST 'https://api.wpush.cn/api/v1/send' \
             -d "apikey=${{ secrets.WPUSH }}" \
-            -d "title=${TITLE}" \
+            -d "title=OpenWrt编译通知" \
             -d "content=${MSG}"
 
       - name: Delete workflow runs
