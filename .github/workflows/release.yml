@@ -26,6 +26,14 @@ on:
         required: false
         default: ''
         type: string
+      openwrt_branch:
+        description: 'OpenWrt 上游（latest = 最新稳定版 tag）'
+        required: false
+        default: 'main'
+        type: choice
+        options:
+          - main
+          - latest
   repository_dispatch:
     types: [packages-updated]
 
@@ -142,9 +150,24 @@ jobs:
           fetch-depth: 0
 
       - name: Load Settings.ini
+        env:
+          UPSTREAM: ${{ github.event.inputs.openwrt_branch }}
         run: |
           echo ${{matrix.target}}
-          source "${{ github.workspace }}/devices/common/settings.ini"
+          SETTINGS="${{ github.workspace }}/devices/common/settings.ini"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "$UPSTREAM" ]; then
+            if [ "$UPSTREAM" = "latest" ]; then
+              BRANCH=$(curl -s https://api.github.com/repos/openwrt/openwrt/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)
+            else
+              BRANCH="$UPSTREAM"
+            fi
+            CUR=$(sed -n 's/^REPO_BRANCH="\(.*\)"/\1/p' "$SETTINGS")
+            if [ -n "$BRANCH" ] && [ "$BRANCH" != "null" ] && [ "$BRANCH" != "$CUR" ]; then
+              sed -i "s/^REPO_BRANCH=.*/REPO_BRANCH=\"$BRANCH\"/" "$SETTINGS"
+              echo "SETTINGS_UPDATED=true" >> $GITHUB_ENV
+            fi
+          fi
+          source "$SETTINGS"
           echo "REPO_URL=${REPO_URL}" >> $GITHUB_ENV
           echo "REPO_BRANCH=${REPO_BRANCH}" >> $GITHUB_ENV
           echo "CONFIG_FILE=${CONFIG_FILE}" >> $GITHUB_ENV
@@ -225,7 +248,8 @@ jobs:
           EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages }}
           ROOTFS_GB: ${{ github.event.inputs.rootfs_gb }}
         run: |
-          OW_TAG=$(git -C openwrt describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' | cut -d. -f1,2)
+          OW_TAG=$(git -C openwrt describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
+          [ "${{ env.REPO_BRANCH }}" = "main" ] && OW_TAG=$(echo "$OW_TAG" | cut -d. -f1,2)
           echo "OW_TAG=${OW_TAG:-SNAPSHOT}" >> $GITHUB_ENV
 
           CFG="${{ github.workspace }}/devices/common/$CONFIG_FILE"
@@ -264,12 +288,12 @@ jobs:
           [ "${COMMON_ONLY}" != "true" ] || cp -f devices/common/99-base files/etc/uci-defaults/
 
       - name: Persist custom config
-        if: matrix.variant == 'common' && env.CONFIG_UPDATED == 'true'
+        if: matrix.variant == 'common' && (env.CONFIG_UPDATED == 'true' || env.SETTINGS_UPDATED == 'true')
         run: |
           cd "${{ github.workspace }}"
-          git add devices/common/.config
+          git add devices/common/.config devices/common/settings.ini
           git diff --cached --quiet || {
-            git commit -m "ci: sync manual package selection"
+            git commit -m "ci: sync manual build settings"
             git push origin HEAD:${{ github.ref_name }}
           }
 
