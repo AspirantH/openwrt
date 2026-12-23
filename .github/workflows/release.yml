@@ -21,6 +21,11 @@ on:
         required: false
         default: ''
         type: string
+      rootfs_gb:
+        description: 'Rootfs 大小（GB，留空按 .config 默认）'
+        required: false
+        default: ''
+        type: string
   repository_dispatch:
     types: [packages-updated]
 
@@ -218,6 +223,7 @@ jobs:
       - name: Load custom configuration
         env:
           EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages }}
+          ROOTFS_GB: ${{ github.event.inputs.rootfs_gb }}
         run: |
           OW_TAG=$(git -C openwrt describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' | cut -d. -f1,2)
           echo "OW_TAG=${OW_TAG:-SNAPSHOT}" >> $GITHUB_ENV
@@ -228,6 +234,7 @@ jobs:
           chmod +x devices/common/$DIY_SH
           /bin/bash "devices/common/$DIY_SH"
           cp -f devices/common/$CONFIG_FILE .config
+          [[ "$ROOTFS_GB" =~ ^[0-9]+$ ]] && sed -i "s/^CONFIG_TARGET_ROOTFS_PARTSIZE=.*/CONFIG_TARGET_ROOTFS_PARTSIZE=$((ROOTFS_GB * 1024))/" .config
           set -f
           for pkg in $EXTRA_PACKAGES; do
             key="CONFIG_PACKAGE_$pkg"
