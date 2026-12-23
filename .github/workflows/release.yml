@@ -425,8 +425,12 @@ jobs:
           sed -i "s/\(kmod-qca.*\)=m/\1=n/" .config
           make defconfig
           fi
-          for pkg in $EXTRA_PACKAGES; do
-            grep -Fq "CONFIG_PACKAGE_$pkg=" .config || echo "::warning::额外软件包未生效: $pkg"
+          for token in $EXTRA_PACKAGES; do
+            case "$token" in
+              -?*) key="CONFIG_PACKAGE_${token#-}"; grep -Fxq "${key}=n" .config || grep -Fxq "# ${key} is not set" .config || echo "::warning::软件包未移除: $key" ;;
+              -*)  continue ;;
+              *)   key="CONFIG_PACKAGE_$token"; grep -Fxq "${key}=y" .config || grep -Fxq "${key}=m" .config || echo "::warning::额外软件包未生效: $token" ;;
+            esac
           done
           cat .config
 
