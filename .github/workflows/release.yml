@@ -179,8 +179,7 @@ jobs:
             echo "COMMON_ONLY=false" >> $GITHUB_ENV
             echo "VARIANT_SUFFIX=-x" >> $GITHUB_ENV
           fi
-          sed -i "1a REPO_TOKEN=${{ secrets.TOKEN_OPENWRT }}" ${{ github.workspace }}/devices/common/diy.sh
-          sed -i "1a TARGET=${{matrix.target}}" ${{ github.workspace }}/devices/common/diy.sh
+          echo "REPO_TOKEN=${{ secrets.TOKEN_OPENWRT }}" >> $GITHUB_ENV
 
       - name: Free disk space
         uses: coder-xiaomo/free-disk-space@main
