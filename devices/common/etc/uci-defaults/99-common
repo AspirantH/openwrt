@@ -1,5 +1,7 @@
 #!/bin/sh
 
+mkdir -p /opt
+
 uci -q set system.@system[0].hostname='OpenWrt'
 uci -q set system.@system[0].timezone='CST-8'
 uci -q set system.@system[0].zonename='Asia/Shanghai'
@@ -36,7 +38,6 @@ uci -q set aria2.@aria2[0].max_concurrent_downloads='20'
 
 uci -q set verysync.config.enabled='1'
 uci -q set verysync.config.port='8886'
-uci -q set verysync.config.profile='/etc/verysync/'
 
 uci -q set fstab.@global[0].auto_mount='0'
 uci -q set fstab.@global[0].anon_mount='0'
