@@ -18,6 +18,10 @@ if [ -f "feeds/AspirantH/luci-mod-status/Makefile" ]; then
   sed -i 's/[[:space:]]*+luci-app-vantage//g' feeds/AspirantH/luci-mod-status/Makefile
 fi
 
+# wechatpush 基础设置页需使用带 getMACHints() 的 Hosts 实例
+WP_JS="feeds/AspirantH/luci-app-wechatpush/htdocs/luci-static/resources/view/wechatpush/config.js"
+[ -f "$WP_JS" ] && sed -i -e "/'require tools.firewall as fwtool';/a 'require network';" -e 's/this\.callHostHints()/network.getHostHints()/' "$WP_JS"
+
 sed -i "s/192.168.1/10.0.0/" package/base-files/files/bin/config_generate
 
 sed -i "s#false; \\\#true; \\\#" include/download.mk
