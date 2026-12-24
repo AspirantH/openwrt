@@ -275,7 +275,8 @@ jobs:
           /bin/bash "devices/common/$DIY_SH"
           cp -f devices/common/$CONFIG_FILE .config
 
-          cp -rf devices/common/etc files/
+          mkdir -p files/etc/uci-defaults
+          cp -rf devices/common/etc/. files/etc/
           [ "${COMMON_ONLY}" != "true" ] || cp -f devices/common/99-base files/etc/uci-defaults/
           case "$PKG_MANAGER" in
             apk)  APK=y; IPKG=n; rm -rf files/etc/opkg; sed -i 's/ luci-lib-ipkg / /' include/target.mk ;;
