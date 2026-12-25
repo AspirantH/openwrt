@@ -277,10 +277,6 @@ jobs:
         run: |
           echo "date2=$(date +'%m/%d %Y')" >> $GITHUB_ENV
 
-          TRIGGER_SUFFIX="-manual${VARIANT_SUFFIX}"
-          echo "TRIGGER_SUFFIX=${TRIGGER_SUFFIX}" >> $GITHUB_ENV
-          echo "Trigger suffix: ${TRIGGER_SUFFIX}"
-
       - name: Clone source code
         run: |
           set -x
@@ -747,7 +743,7 @@ jobs:
             exit 1
           fi
           build_date=$(date +%Y%m%d)
-          release_name="${build_date}-openwrt${TRIGGER_SUFFIX}-${PKG_TAG}-x86-64-generic-squashfs-combined-efi.img.gz"
+          release_name="${build_date}-openwrt${VARIANT_SUFFIX}-${PKG_TAG}-x86-64-generic-squashfs-combined-efi.img.gz"
           cp "$firmware_file" "$release_name"
           echo "RELEASE_FILE=$(pwd)/$release_name" >> $GITHUB_ENV
           echo "RELEASE_FILENAME=$release_name" >> $GITHUB_ENV
@@ -775,7 +771,7 @@ jobs:
 
           DATE_PREFIX=$(echo "$GZ_FILE" | grep -oE '^[0-9]{8}')
           [ -z "$DATE_PREFIX" ] && DATE_PREFIX=$(date +%Y%m%d)
-          ISO_NAME="${DATE_PREFIX}-openwrt${TRIGGER_SUFFIX}-${PKG_TAG}-x86-64-generic-squashfs-combined-efi.iso"
+          ISO_NAME="${DATE_PREFIX}-openwrt${VARIANT_SUFFIX}-${PKG_TAG}-x86-64-generic-squashfs-combined-efi.iso"
           echo "ISO_NAME=$ISO_NAME" >> $GITHUB_ENV
           echo "ISO 文件名: $ISO_NAME"
 
