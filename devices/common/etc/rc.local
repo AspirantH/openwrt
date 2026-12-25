@@ -1,27 +1,7 @@
 #!/bin/sh
 rm -f /etc/init.d/led
 
-rootdev=$(readlink -f /dev/root)
-rootdev=${rootdev#/dev/}
-disk=${rootdev%[0-9]*}; disk=${disk%p}
-[ -n "$disk" ] && [ "$disk" != "$rootdev" ] || exit 1
-
-target=""; best=0
-for part in $(blkid -t TYPE=ext4 -o device 2>/dev/null); do
-    case "$part" in /dev/"$disk"p[0-9]*|/dev/"$disk"[0-9]*) ;; *) continue ;; esac
-    [ "$part" = "/dev/$rootdev" ] && continue
-    devname=${part#/dev/}
-    size=$(cat "/sys/block/$disk/$devname/size" 2>/dev/null)
-    [ "${size:-0}" -gt "$best" ] && { best=$size; target=$part; }
-done
-[ -n "$target" ] || exit 1
-
-opt_src=$(awk '$2=="/opt" {print $1; exit}' /proc/mounts)
-[ "$opt_src" = "$target" ] && exit 0
-
-cur_mount=$(awk -v p="$target" '$1==p {print $2; exit}' /proc/mounts)
-[ -n "$cur_mount" ] && [ "$cur_mount" != "/opt" ] && umount "$cur_mount"
-if mountpoint -q /opt; then umount /opt || exit 1; fi
-mkdir -p /opt
-mount -t ext4 "$target" /opt || exit 1
+# /opt 主挂载已由 /etc/init.d/optmount (S15) 在其它服务启动前完成；
+# 这里仅作为块设备迟到时的幂等兜底，不影响已挂载的 /opt。
+[ -x /etc/init.d/optmount ] && /etc/init.d/optmount start
 exit 0

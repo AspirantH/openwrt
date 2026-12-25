@@ -1,0 +1,98 @@
+#!/bin/sh /etc/rc.common
+# 在其它服务启动之前，把剩余 ext4 分区中空间最大的一个挂载到 /opt。
+# 首次刷机冷启动时块设备可能尚未扫描完成，因此等待并重试；绝不挂载到 /mnt/*。
+START=15
+STOP=90
+
+root_device() {
+	local r
+
+	r=$(readlink -f /dev/root 2>/dev/null)
+	case "$r" in
+	/dev/*)
+		echo "$r"
+		return
+		;;
+	esac
+
+	r=$(sed -n 's/.*[ 	]root=\([^ 	]*\).*/\1/p' /proc/cmdline)
+	case "$r" in
+	UUID=*)        blkid -U "${r#UUID=}" 2>/dev/null ;;
+	PARTUUID=*)    blkid -t "PARTUUID=${r#PARTUUID=}" -o device 2>/dev/null | head -n 1 ;;
+	/dev/*)        readlink -f "$r" 2>/dev/null ;;
+	esac
+}
+
+# /sys/block/<disk>/<part>/size 的单位是 512 字节扇区
+part_size() {
+	local dev=${1#/dev/} disk
+
+	disk=$(printf '%s' "$dev" | sed -E 's/(p?)[0-9]+$//')
+	cat "/sys/block/$disk/$dev/size" 2>/dev/null || echo 0
+}
+
+# 排除根分区、overlay 分区、/rom、/boot 等系统分区，避免把 rootfs 挂到 /opt
+is_system_part() {
+	local p=$1 m src
+
+	for m in / /rom /overlay /boot /boot/efi; do
+		src=$(awk -v mp="$m" '$2==mp {print $1; exit}' /proc/mounts)
+		[ "$src" = "$p" ] && return 0
+	done
+	return 1
+}
+
+mount_opt() {
+	local root target best=0 part size cur_mount opt_src i
+
+	root=$(root_device)
+	[ -n "$root" ] && root=$(readlink -f "$root" 2>/dev/null)
+
+	# 等待内核分区扫描与 blkid 探测就绪（首次启动最多等 20 秒）
+	i=0
+	while [ "$i" -lt 20 ]; do
+		[ -n "$(blkid -t TYPE=ext4 -o device 2>/dev/null)" ] && break
+		command -v block >/dev/null 2>&1 && block scan >/dev/null 2>&1
+		command -v udevadm >/dev/null 2>&1 && udevadm settle -t 1 >/dev/null 2>&1
+		i=$((i + 1))
+		sleep 1
+	done
+
+	target=""
+	best=0
+	for part in $(blkid -t TYPE=ext4 -o device 2>/dev/null); do
+		[ -n "$root" ] && [ "$part" = "$root" ] && continue
+		[ "$part" = "/dev/root" ] && continue
+		is_system_part "$part" && continue
+		size=$(part_size "$part")
+		[ "${size:-0}" -gt "$best" ] || continue
+		best=$size
+		target=$part
+	done
+	[ -n "$target" ] || return 1
+
+	opt_src=$(awk '$2=="/opt" {print $1; exit}' /proc/mounts)
+	[ "$opt_src" = "$target" ] && return 0
+
+	# 若目标分区已被自动挂载到 /mnt/* 等位置，先卸载再挂到 /opt
+	cur_mount=$(awk -v p="$target" '$1==p {print $2; exit}' /proc/mounts)
+	[ -n "$cur_mount" ] && [ "$cur_mount" != "/opt" ] && umount "$cur_mount" 2>/dev/null
+
+	if mountpoint -q /opt 2>/dev/null; then
+		umount /opt || return 1
+	fi
+	mkdir -p /opt
+	mount -t ext4 "$target" /opt || return 1
+	logger -t optmount "mounted $target -> /opt (${best} sectors)"
+	return 0
+}
+
+start() {
+	mount_opt || logger -t optmount "no ext4 partition mounted to /opt"
+}
+
+stop() {
+	if mountpoint -q /opt 2>/dev/null; then
+		umount /opt
+	fi
+}

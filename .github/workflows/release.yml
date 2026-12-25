@@ -296,8 +296,11 @@ jobs:
           /bin/bash "devices/common/$DIY_SH"
           cp -f devices/common/$CONFIG_FILE .config
 
-          mkdir -p files/etc/uci-defaults
+          mkdir -p files/etc/uci-defaults files/etc/rc.d files/etc/verysync
           cp -rf devices/common/etc/. files/etc/
+          # 在 openlist/gately/ttyd/verysync 等所有 S99 服务之前挂载 /opt
+          chmod +x files/etc/init.d/optmount
+          ln -sf ../init.d/optmount files/etc/rc.d/S15optmount
           [ "${COMMON_ONLY}" != "true" ] || cp -f devices/common/99-base files/etc/uci-defaults/
           case "$PKG_MANAGER" in
             apk)  APK=y; IPKG=n; rm -rf files/etc/opkg; sed -i 's/ luci-lib-ipkg / /' include/target.mk ;;
