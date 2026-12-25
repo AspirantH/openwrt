@@ -533,11 +533,7 @@ jobs:
           fi
 
           if [ "${BUILD_ISO}" = "true" ]; then
-            if [ "${COMMON_ONLY}" = "true" ]; then
-              ISO_DESC="已启用（原始 ISO，构建成功时随 Release 发布）"
-            else
-              ISO_DESC="已启用（加密的 \`.iso.7z\`，构建成功时随 Release 发布）"
-            fi
+            ISO_DESC="已启用（构建成功时随 Release 发布）"
           else
             ISO_DESC="未启用（build_iso=false）"
           fi
@@ -581,16 +577,8 @@ jobs:
             echo "### 使用说明"
             echo ""
             echo "- 默认管理地址：<https://10.0.0.1>（WAN 口为 \`eth0\`，其余网口桥接进 LAN）"
-            if [ "${COMMON_ONLY}" != "true" ]; then
-              echo "- 个人版镜像 / ISO 在 Release 中以 7z 加密包（\`.7z\` 后缀）发布，解压密码与个人配置 \`etc.7z\` 相同"
-              echo "- 未加密的原始 \`.img.gz\` 仅通过 WebDAV 分发"
-            fi
             if [ "${BUILD_ISO}" = "true" ]; then
-              if [ "${COMMON_ONLY}" = "true" ]; then
-                echo "- ISO 为原始镜像，构建成功时随 Release 发布"
-              else
-                echo "- ISO 只以加密的 \`.iso.7z\` 形式保留在 Release"
-              fi
+              echo "- ISO 构建成功时随 Release 发布"
             else
               echo "- 本次关闭了 ISO 构建（build_iso=false），不会生成或发布 ISO"
             fi
@@ -809,7 +797,7 @@ jobs:
             local src="$1"
             7z a -t7z -mx=1 -mhe=on -y -bd -p"${PASS}" "${src}.7z" "$src" > /dev/null
             7z t -p"${PASS}" "${src}.7z" > /dev/null
-            echo "已生成加密包: ${src}.7z ($(numfmt --to=iec "$(stat -c%s "${src}.7z")"))"
+            echo "已生成归档: ${src}.7z ($(numfmt --to=iec "$(stat -c%s "${src}.7z")"))"
             add_asset "${src}.7z"
           }
 
@@ -820,10 +808,9 @@ jobs:
             fi
           else
             if [ -z "${PASS}" ]; then
-              echo "::error::未配置 secret DB_PASSWORD，无法加密个人版产物"
+              echo "::error::未配置 secret DB_PASSWORD"
               exit 1
             fi
-            # 个人版：原始 img.gz / ISO 不再发布，统一用 7z 加密（密码与个人配置 etc.7z 相同）
             encrypt_asset "${RELEASE_FILE}"
             if [ -n "$ISO_PATH" ]; then
               encrypt_asset "${ISO_PATH}"
@@ -1026,7 +1013,7 @@ jobs:
             exit $CURL_RC
           fi
 
-          # WebDAV 只放未加密的原始固件镜像；个人版 ISO 只以 7z 形式随 GitHub Release 发布
+          # WebDAV 仅上传原始固件镜像
           total_h=$(fmt_size "$TOTAL_BYTES"); done_h=$(fmt_size "$DONE_BYTES")
           echo "[TOTAL] 100%  ${done_h} / ${total_h}"
           echo "[DONE] WebDAV 上传流程结束"
@@ -1053,7 +1040,7 @@ jobs:
               ISO_LABEL="${ISO_FILENAME}"
               ISO_FILESIZE="N/A"
               if [ -f "${ISO_ASSET_PATH}.7z" ]; then
-                ISO_LABEL="${ISO_FILENAME}.7z（7z 加密）"
+                ISO_LABEL="${ISO_FILENAME}.7z"
                 ISO_FILESIZE=$(du -h "${ISO_ASSET_PATH}.7z" | cut -f1)
               elif [ -f "${ISO_ASSET_PATH}" ]; then
                 ISO_FILESIZE=$(du -h "${ISO_ASSET_PATH}" | cut -f1)
@@ -1062,7 +1049,7 @@ jobs:
 
             RELEASE_URL="${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ env.OW_TAG }}${{ env.VARIANT_SUFFIX }}"
             if [[ "${{ steps.upload-webdav.outcome }}" == "success" ]]; then
-              UPLOAD_STATUS="WebDAV 上传成功（仅原始 img.gz）"
+              UPLOAD_STATUS="WebDAV 上传成功"
               PUBLIC_PREFIX="${WEBDAV_PUBLIC_URL:-${{ secrets.WEBDAV_URL }}}"
               DL_NAME=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$FILENAME")
               DOWNLOAD_LINK="${PUBLIC_PREFIX}/${{ env.WEBDAV_SUBDIR }}${DL_NAME}"
@@ -1083,7 +1070,7 @@ jobs:
             fi
 
             ASSET_LABEL="${FILENAME}"
-            [ "${COMMON_ONLY}" = "true" ] || ASSET_LABEL="${FILENAME}.7z（7z 加密，解压密码同 etc.7z）"
+            [ "${COMMON_ONLY}" = "true" ] || ASSET_LABEL="${FILENAME}.7z"
 
             fmt_list() {
               if [ -n "$1" ]; then
