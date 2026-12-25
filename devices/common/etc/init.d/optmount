@@ -68,12 +68,23 @@ mount_opt() {
 	root=$(root_device)
 	[ -n "$root" ] && root=$(readlink -f "$root" 2>/dev/null)
 
-	# 等待内核分区扫描与 blkid 探测就绪，直到出现非系统 ext4 分区（最多 20 秒）
+	# 等待内核分区扫描与 blkid 探测就绪，直到出现非系统 ext4 分区（最多 15 秒）；
+	# 连续 5 秒没有新分区则提前退出，避免无数据盘的系统（如公共版 ISO）每次启动白等
 	i=0
-	while [ "$i" -lt 20 ]; do
-		[ -n "$(candidate_parts)" ] && break
+	stable=0
+	prev_parts="__init__"
+	while [ "$i" -lt 15 ]; do
+		cur_parts=$(candidate_parts)
+		[ -n "$cur_parts" ] && break
 		command -v block >/dev/null 2>&1 && block scan >/dev/null 2>&1
 		command -v udevadm >/dev/null 2>&1 && udevadm settle -t 1 >/dev/null 2>&1
+		if [ "$cur_parts" = "$prev_parts" ]; then
+			stable=$((stable + 1))
+			[ "$stable" -ge 5 ] && break
+		else
+			stable=0
+			prev_parts=$cur_parts
+		fi
 		i=$((i + 1))
 		sleep 1
 	done
