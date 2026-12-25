@@ -136,7 +136,10 @@ jobs:
     name: Build ${{matrix.target}} (${{matrix.variant}})
     strategy:
       fail-fast: false
-      max-parallel: 1
+      # common / personal 两个变体各自运行在独立的 runner 上，磁盘互不共享，并发编译不会叠加占用；
+      # 4GB rootfs 单次构建的峰值占用（build_dir + staging_dir + 镜像/ISO 中间产物）约 40GB，
+      # 在 Free disk space 释放后的可用空间之内，故不再串行排队。
+      max-parallel: 2
       matrix:
         target: ["${{ github.event.client_payload.target || 'x86_64' }}"]
         variant: ${{ fromJson(needs.check.outputs.variants) }}
@@ -439,6 +442,121 @@ jobs:
           grep -q '^CONFIG_USE_APK=y' .config && echo 'PKG_TAG=apk' >> $GITHUB_ENV || echo 'PKG_TAG=opkg' >> $GITHUB_ENV
           cat .config
 
+      - name: Generate release notes
+        id: notes
+        env:
+          TARGET: ${{ matrix.target }}
+          INPUT_EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages }}
+          INPUT_ROOTFS_GB: ${{ github.event.inputs.rootfs_gb }}
+          INPUT_UPSTREAM: ${{ github.event.inputs.openwrt_branch }}
+          INPUT_PKG_MANAGER: ${{ github.event.inputs.package_manager }}
+        run: |
+          set -euo pipefail
+          cd openwrt
+
+          ROOTFS_MB="$(awk -F= '/^CONFIG_TARGET_ROOTFS_PARTSIZE=/{ gsub(/"/, "", $2); print $2; exit }' .config)"
+          if [[ "${ROOTFS_MB}" =~ ^[0-9]+$ ]]; then
+            if [ "$((ROOTFS_MB % 1024))" -eq 0 ]; then
+              ROOTFS_INFO="$((ROOTFS_MB / 1024)) GB"
+            else
+              ROOTFS_INFO="${ROOTFS_MB} MB"
+            fi
+          else
+            ROOTFS_INFO="未设置"
+          fi
+
+          # 定制 feed（非 OpenWrt 官方源）提供且已在 .config 中启用的 LuCI 应用 / 主题
+          APPS_FILE="$(mktemp)"
+          THEMES_FILE="$(mktemp)"
+          for link in package/feeds/AspirantH/*; do
+            [ -e "$link" ] || continue
+            pkg="$(basename "$link")"
+            # 官方源也提供同名包时，不视为定制包
+            if [ -e "package/feeds/luci/$pkg" ] || [ -e "package/feeds/packages/$pkg" ]; then
+              continue
+            fi
+            grep -qx "CONFIG_PACKAGE_${pkg}=y" .config || continue
+            case "$pkg" in
+              luci-app-*)   printf '%s\n' "${pkg#luci-app-}" >> "$APPS_FILE" ;;
+              luci-theme-*) printf '%s\n' "${pkg#luci-theme-}" >> "$THEMES_FILE" ;;
+            esac
+          done
+          sort -u -o "$APPS_FILE" "$APPS_FILE"
+          sort -u -o "$THEMES_FILE" "$THEMES_FILE"
+
+          case "${GITHUB_EVENT_NAME}" in
+            workflow_dispatch)   TRIGGER_DESC="手动触发（workflow_dispatch）" ;;
+            repository_dispatch) TRIGGER_DESC="定制源更新自动触发（repository_dispatch）" ;;
+            *)                   TRIGGER_DESC="${GITHUB_EVENT_NAME}" ;;
+          esac
+
+          if [ "${COMMON_ONLY}" = "true" ]; then
+            VARIANT_DESC="通用版（仅通用配置）"
+          else
+            VARIANT_DESC="个人版（通用配置 + 个人配置）"
+          fi
+
+          NOTES="${GITHUB_WORKSPACE}/release_notes.md"
+          {
+            echo "## 固件信息"
+            echo ""
+            echo "| 项目 | 内容 |"
+            echo "| --- | --- |"
+            echo "| 构建日期 | ${date2} |"
+            echo "| 目标设备 | \`${TARGET}\` |"
+            echo "| OpenWrt 上游 | \`${REPO_BRANCH}\` |"
+            echo "| OpenWrt 版本 | \`${OW_TAG}\` |"
+            echo "| 包管理器 | \`${PKG_TAG}\` |"
+            echo "| Rootfs 大小 | ${ROOTFS_INFO} |"
+            echo "| 固件变体 | ${VARIANT_DESC} |"
+            echo "| 触发方式 | ${TRIGGER_DESC} |"
+            echo ""
+            echo "### 定制软件（定制源 AspirantH）"
+            echo ""
+            if [ -s "$APPS_FILE" ]; then
+              echo "从 \`.config\` 中提取到定制源提供且已启用的 LuCI 应用共 $(wc -l < "$APPS_FILE") 个（已省略 \`luci-app-\` 前缀）："
+              echo ""
+              sed 's/^/- /' "$APPS_FILE"
+            else
+              echo "本次构建未启用定制源提供的 LuCI 应用。"
+            fi
+            if [ -s "$THEMES_FILE" ]; then
+              echo ""
+              echo "定制主题：$(awk 'NR > 1 { printf "、" } { printf "`%s`", $0 }' "$THEMES_FILE")"
+            fi
+            echo ""
+            echo "### 本次构建参数"
+            echo ""
+            echo "| 参数 | 取值 |"
+            echo "| --- | --- |"
+            echo "| openwrt_branch | \`${INPUT_UPSTREAM:-未指定（跟随 settings.ini）}\` |"
+            echo "| package_manager | \`${INPUT_PKG_MANAGER:-未指定（按 .config）}\` |"
+            echo "| rootfs_gb | \`${INPUT_ROOTFS_GB:-未指定（按 .config）}\` |"
+            echo "| extra_packages | \`${INPUT_EXTRA_PACKAGES:-未指定}\` |"
+            echo ""
+            echo "### 使用说明"
+            echo ""
+            echo "- 默认管理地址：<https://10.0.0.1>（WAN 口为 \`eth0\`，其余网口桥接进 LAN）"
+            if [ "${COMMON_ONLY}" != "true" ]; then
+              echo "- 个人版镜像 / ISO 在 Release 中以 7z 加密包（\`.7z\` 后缀）发布，解压密码与个人配置 \`etc.7z\` 相同"
+              echo "- 未加密的原始 \`.img.gz\` 仅通过 WebDAV 分发；ISO 只以加密的 \`.iso.7z\` 形式保留在 Release"
+            fi
+          } > "$NOTES"
+
+          {
+            echo "RELEASE_NOTES_FILE=${NOTES}"
+            echo "CUSTOM_APPS<<__CUSTOM_APPS__"
+            cat "$APPS_FILE"
+            echo "__CUSTOM_APPS__"
+            echo "CUSTOM_THEMES<<__CUSTOM_THEMES__"
+            cat "$THEMES_FILE"
+            echo "__CUSTOM_THEMES__"
+          } >> "$GITHUB_ENV"
+
+          cat "$NOTES"
+          cat "$NOTES" >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$APPS_FILE" "$THEMES_FILE"
+
       - name: Cache
         id: cache
         uses: stupidloud/cachewrtbuild@main
@@ -606,6 +724,60 @@ jobs:
             echo "✅ ISO 生成成功: $ISO_PATH"
             echo "ISO 大小: $(numfmt --to=iec $(stat -c%s "$ISO_PATH"))"
           fi
+          # 解压出来的原始镜像只用于生成 ISO，及时清理以给 4GB rootfs 预留磁盘空间
+          IMG_PATH="${{ steps.prepare-iso.outputs.IMG_PATH }}"
+          if [ -n "$IMG_PATH" ] && [ -f "$IMG_PATH" ]; then
+            rm -f "$IMG_PATH"
+            echo "已清理解压后的镜像: $IMG_PATH"
+          fi
+          df -hT
+
+      - name: Package release assets
+        id: assets
+        if: env.RELEASE_FILE != ''
+        env:
+          PASS: ${{ secrets.DB_PASSWORD }}
+          ISO_PATH: ${{ github.workspace }}/output/${{ env.ISO_NAME }}
+        run: |
+          set -euo pipefail
+
+          ASSETS=""
+          add_asset() {
+            if [ -n "$ASSETS" ]; then
+              ASSETS="${ASSETS}"$'\n'"$1"
+            else
+              ASSETS="$1"
+            fi
+          }
+
+          if [ "${COMMON_ONLY}" = "true" ]; then
+            add_asset "${RELEASE_FILE}"
+            if [ -f "${ISO_PATH}" ]; then
+              add_asset "${ISO_PATH}"
+            fi
+          else
+            if [ -z "${PASS}" ]; then
+              echo "::error::未配置 secret DB_PASSWORD，无法加密个人版产物"
+              exit 1
+            fi
+            # 个人版：原始 img.gz / ISO 不再发布，统一用 7z 加密（密码与个人配置 etc.7z 相同）
+            for src in "${RELEASE_FILE}" "${ISO_PATH}"; do
+              [ -f "$src" ] || continue
+              7z a -t7z -mx=1 -mhe=on -y -bd -p"${PASS}" "${src}.7z" "$src" > /dev/null
+              7z t -p"${PASS}" "${src}.7z" > /dev/null
+              size_h="$(numfmt --to=iec "$(stat -c%s "${src}.7z")")"
+              echo "已生成加密包: ${src}.7z (${size_h})"
+              add_asset "${src}.7z"
+            done
+          fi
+
+          {
+            echo "RELEASE_ASSETS<<__RELEASE_ASSETS__"
+            printf '%s\n' "${ASSETS}"
+            echo "__RELEASE_ASSETS__"
+          } >> "$GITHUB_ENV"
+          printf 'Release 发布资产：\n%s\n' "${ASSETS}"
+          df -hT
 
       - name: Create release
         id: create-release
@@ -614,14 +786,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.TOKEN_OPENWRT }}
         with:
-          files: |
-            ${{ env.RELEASE_FILE }}
-            ${{ github.workspace }}/output/${{ env.ISO_NAME }}
+          files: ${{ env.RELEASE_ASSETS }}
           name: "${{ env.date2 }} ${{matrix.target}} ${{ env.EMOJI }}"
           tag_name: "${{ env.OW_TAG }}${{ env.VARIANT_SUFFIX }}"
-          body: |
-            - 固件: `${{ env.RELEASE_FILENAME }}`
-            - ISO: `${{ env.ISO_NAME }}`
+          body_path: ${{ env.RELEASE_NOTES_FILE }}
           draft: false
           prerelease: false
           generate_release_notes: false
@@ -784,9 +952,6 @@ jobs:
           FILENAME="$(basename "$RELEASE_FILE")"
           ENCODED_FILENAME="$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$FILENAME")"
           REMOTE_FILE="${REMOTE_DIR%/}/${ENCODED_FILENAME}"
-          ISO_PATH="${{ github.workspace }}/output/${{ env.ISO_NAME }}"
-          ISO_ENCODED="$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "${{ env.ISO_NAME }}")"
-          ISO_REMOTE="${REMOTE_DIR%/}/${ISO_ENCODED}"
 
           echo "Workflow 已运行: $(elapsed_since_run) 秒"
           set +e
@@ -802,25 +967,10 @@ jobs:
             exit $CURL_RC
           fi
 
-          if [ -f "$ISO_PATH" ]; then
-            upload_one "$ISO_PATH" "$ISO_REMOTE" "ISO" || exit $?
-            total_h=$(fmt_size "$TOTAL_BYTES"); done_h=$(fmt_size "$DONE_BYTES")
-            pct_total=$(( DONE_BYTES * 100 / TOTAL_BYTES ))
-            echo "[TOTAL] ${pct_total}%  ${done_h} / ${total_h}"
-          else
-            echo "[SKIP] 未找到 ISO 文件，跳过 ISO 上传"
-          fi
+          # WebDAV 只放未加密的原始固件镜像；个人版 ISO 只以 7z 形式随 GitHub Release 发布
+          total_h=$(fmt_size "$TOTAL_BYTES"); done_h=$(fmt_size "$DONE_BYTES")
+          echo "[TOTAL] 100%  ${done_h} / ${total_h}"
           echo "[DONE] WebDAV 上传流程结束"
-
-      - name: Clean
-        if: env.COMMON_ONLY != 'true' && steps.upload-webdav.outcome == 'success' && env.RELEASE_FILE != ''
-        continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.TOKEN_OPENWRT }}
-        run: |
-          TAG_NAME="${{ env.OW_TAG }}${{ env.VARIANT_SUFFIX }}"
-          echo "Deleting release ${TAG_NAME} (WebDAV succeeded) ..."
-          gh release delete "${TAG_NAME}" -y --cleanup-tag --repo "${{ github.repository }}"
 
       - name: WPush NOTICE
         continue-on-error: true
@@ -830,33 +980,44 @@ jobs:
         run: |
           if [[ "${{ steps.compile.outcome }}" == "success" && -n "${{ env.RELEASE_FILE }}" ]]; then
             FILENAME=$(basename "${{ env.RELEASE_FILE }}")
-            FILESIZE=$(du -h "${{ env.RELEASE_FILE }}" | cut -f1)
+            ASSET_PATH="${{ env.RELEASE_FILE }}"
+            if [ -f "${ASSET_PATH}.7z" ]; then
+              ASSET_PATH="${ASSET_PATH}.7z"
+            fi
+            FILESIZE=$(du -h "$ASSET_PATH" | cut -f1)
             ISO_FILENAME="${{ env.ISO_NAME }}"
+            ISO_ASSET_PATH="${{ github.workspace }}/output/${{ env.ISO_NAME }}"
+            ISO_LABEL="${ISO_FILENAME}"
             ISO_FILESIZE="N/A"
-            [ -f "${{ github.workspace }}/output/${{ env.ISO_NAME }}" ] && \
-              ISO_FILESIZE=$(du -h "${{ github.workspace }}/output/${{ env.ISO_NAME }}" | cut -f1)
+            if [ -f "${ISO_ASSET_PATH}.7z" ]; then
+              ISO_LABEL="${ISO_FILENAME}.7z（7z 加密）"
+              ISO_FILESIZE=$(du -h "${ISO_ASSET_PATH}.7z" | cut -f1)
+            elif [ -f "${ISO_ASSET_PATH}" ]; then
+              ISO_FILESIZE=$(du -h "${ISO_ASSET_PATH}" | cut -f1)
+            fi
 
+            RELEASE_URL="${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ env.OW_TAG }}${{ env.VARIANT_SUFFIX }}"
             if [[ "${{ steps.upload-webdav.outcome }}" == "success" ]]; then
-              UPLOAD_STATUS="WebDAV 上传成功"
+              UPLOAD_STATUS="WebDAV 上传成功（仅原始 img.gz）；ISO 见 Release 的 7z"
               PUBLIC_PREFIX="${WEBDAV_PUBLIC_URL:-${{ secrets.WEBDAV_URL }}}"
               DL_NAME=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$FILENAME")
               DOWNLOAD_LINK="${PUBLIC_PREFIX}/${{ env.WEBDAV_SUBDIR }}${DL_NAME}"
-              ISO_DOWNLOAD_LINK="${PUBLIC_PREFIX}/${{ env.WEBDAV_SUBDIR }}${ISO_FILENAME}"
+              ISO_DOWNLOAD_LINK="${RELEASE_URL}"
             else
               UPLOAD_STATUS="已发布至 GitHub Release"
               [ "${COMMON_ONLY}" = "true" ] || UPLOAD_STATUS="WebDAV 上传失败（已发布至 GitHub Release）"
-              DOWNLOAD_LINK="${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ env.OW_TAG }}${{ env.VARIANT_SUFFIX }}"
-              ISO_DOWNLOAD_LINK="${DOWNLOAD_LINK}"
+              DOWNLOAD_LINK="${RELEASE_URL}"
+              ISO_DOWNLOAD_LINK="${RELEASE_URL}"
             fi
 
-            cd openwrt
-            PLUGINS=$(grep -E '^CONFIG_PACKAGE_(luci-app-|luci-theme-|zerotier|aria2|openlist)=' .config \
-                      | grep '=y' | sed 's/CONFIG_PACKAGE_//;s/=y//' | head -n 10)
-            if [[ -n "$PLUGINS" ]]; then
-              PLUGIN_LIST=$(echo "$PLUGINS" | sed 's/^/- /')
+            if [[ -n "${CUSTOM_APPS:-}" ]]; then
+              PLUGIN_LIST=$(printf '%s\n' "${CUSTOM_APPS}" | sed 's/^/- /')
             else
-              PLUGIN_LIST="（未提取到已安装软件包列表）"
+              PLUGIN_LIST="（本次未启用定制源 LuCI 应用）"
             fi
+
+            ASSET_LABEL="${FILENAME}"
+            [ "${COMMON_ONLY}" = "true" ] || ASSET_LABEL="${FILENAME}.7z（7z 加密，解压密码同 etc.7z）"
 
             CHANGED_PKGS_LIST="（本次无软件包变更）"
             if [[ -n "${CHANGED_PACKAGES:-}" ]]; then
@@ -868,8 +1029,8 @@ jobs:
               "" \
               "设备：${{ matrix.target }}" \
               "编译日期：${{ env.date2 }}" \
-              "固件文件：${FILENAME} (${FILESIZE})" \
-              "ISO 文件：${ISO_FILENAME} (${ISO_FILESIZE})" \
+              "固件文件：${ASSET_LABEL} (${FILESIZE})" \
+              "ISO 文件：${ISO_LABEL} (${ISO_FILESIZE})" \
               "上传状态：${UPLOAD_STATUS}" \
               "" \
               "固件下载：${DOWNLOAD_LINK}" \
@@ -878,7 +1039,7 @@ jobs:
               "变更的软件包：" \
               "${CHANGED_PKGS_LIST}" \
               "" \
-              "主要插件：" \
+              "定制插件（AspirantH 源）：" \
               "${PLUGIN_LIST}")
           else
             MSG=$(printf '%s\n' \

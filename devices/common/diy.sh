@@ -18,6 +18,20 @@ if [ -f "feeds/AspirantH/luci-mod-status/Makefile" ]; then
   sed -i 's/[[:space:]]*+luci-app-vantage//g' feeds/AspirantH/luci-mod-status/Makefile
 fi
 
+# 定制 feed 的 luci-mod-status 依赖 luci-mod-dashboard，后者的
+# view/dashboard/include/20_lan.js 里有 'require tools.dhcp'；该静态资源由 luci-base 提供，
+# 且只存在于较新的 luci master（24.10 / 25.x 等发布分支没有）。当 luci-base 与定制 feed 里的
+# luci 模块版本不一致时，/www/luci-static/resources/tools/dhcp.js 缺失，登录
+# /cgi-bin/luci/admin/dashboard 就会报：
+#   HTTP error 404 while loading class file "/luci-static/resources/tools/dhcp.js"
+# 这里在 luci-base 未提供该文件时，用仓库内置的副本补齐（files/ 覆盖层优先于软件包安装结果）。
+LUCI_DHCP_JS="feeds/luci/modules/luci-base/htdocs/luci-static/resources/tools/dhcp.js"
+if [ ! -f "$LUCI_DHCP_JS" ]; then
+  echo "luci-base 未提供 tools/dhcp.js，使用内置副本补齐（修复 dashboard 404）"
+  install -D -m 644 devices/common/www/luci-static/resources/tools/dhcp.js \
+    files/www/luci-static/resources/tools/dhcp.js
+fi
+
 # wechatpush 基础设置页需使用带 getMACHints() 的 Hosts 实例
 WP_JS="feeds/AspirantH/luci-app-wechatpush/htdocs/luci-static/resources/view/wechatpush/config.js"
 [ -f "$WP_JS" ] && sed -i -e "/'require tools.firewall as fwtool';/a 'require network';" -e 's/this\.callHostHints()/network.getHostHints()/' "$WP_JS"
