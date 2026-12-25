@@ -47,76 +47,126 @@ on:
         required: false
         default: true
         type: boolean
-  repository_dispatch:
-    types: [packages-updated]
 
 env:
   WPUSH: ${{ secrets.WPUSH }}
 
 jobs:
+  sync-packages:
+    runs-on: ubuntu-latest
+    name: Sync packages feed
+    outputs:
+      changed_packages: ${{ steps.sync.outputs.changed_packages }}
+      main_packages: ${{ steps.sync.outputs.main_packages }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: Dispatch and wait for packages sync
+        id: sync
+        env:
+          TOKEN: ${{ secrets.TOKEN_OPENWRT }}
+          API: https://api.github.com/repos/AspirantH/openwrt-packages
+        run: |
+          set -euo pipefail
+          before_sha=$(curl -sf -H "Authorization: token $TOKEN" "$API/commits?per_page=1" | jq -r '.[0].sha // empty')
+          started_at=$(date -u -d '2 seconds ago' +%Y-%m-%dT%H:%M:%SZ)
+
+          curl -sf -X POST "$API/dispatches" \
+            -H "Accept: application/vnd.github.everest-preview+json" \
+            -H "Authorization: token $TOKEN" \
+            -d '{"event_type": "update"}'
+
+          # 等待本次触发的同步运行出现并结束
+          deadline=$(( $(date +%s) + 2400 ))
+          run_id=""
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            sleep 10
+            run_id=$(curl -sf -H "Authorization: token $TOKEN" \
+              "$API/actions/runs?event=repository_dispatch&per_page=10" | \
+              jq -r --arg t "$started_at" \
+                '.workflow_runs[] | select(.created_at >= $t) | select(.name | test("sync upstream"; "i")) | .id' | \
+              sort -n | tail -1)
+            [ -n "$run_id" ] && break
+          done
+          [ -n "$run_id" ] || { echo "::error::未检测到软件包同步运行"; exit 1; }
+
+          state=""
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            state=$(curl -sf -H "Authorization: token $TOKEN" "$API/actions/runs/$run_id" | \
+              jq -r '.status + " " + (.conclusion // "")')
+            case "$state" in
+              completed*) break ;;
+            esac
+            sleep 15
+          done
+          [ "${state%% *}" = "completed" ] || { echo "::error::软件包同步超时"; exit 1; }
+          [ "${state#* }" = "success" ] || { echo "::error::软件包同步失败: $state"; exit 1; }
+
+          after_sha=$(curl -sf -H "Authorization: token $TOKEN" "$API/commits?per_page=1" | jq -r '.[0].sha // empty')
+          changed_packages=""
+          main_packages=""
+          if [ -n "$before_sha" ] && [ -n "$after_sha" ] && [ "$before_sha" != "$after_sha" ]; then
+            changed_packages=$(curl -sf -H "Authorization: token $TOKEN" \
+              "$API/compare/${before_sha}...${after_sha}?per_page=100" | \
+              jq -r '.files[]?.filename // empty' | awk -F'/' 'NF>1 && $1 !~ /^\./ {print $1}' | sort -u | head -30)
+            # 主要软件包：本次更新且已在 .config 中启用的包
+            if [ -n "$changed_packages" ]; then
+              main_packages=$(printf '%s\n' "$changed_packages" | while read -r pkg; do
+                grep -qx "CONFIG_PACKAGE_${pkg}=y" devices/common/.config && echo "$pkg"
+              done)
+            fi
+          fi
+          echo "changed_packages=$(printf '%s' "$changed_packages" | tr '\n' ',' | sed 's/,$//')" >> "$GITHUB_OUTPUT"
+          echo "main_packages=$(printf '%s' "$main_packages" | tr '\n' ',' | sed 's/,$//')" >> "$GITHUB_OUTPUT"
+          echo "before_sha=$before_sha" >> "$GITHUB_OUTPUT"
+          echo "after_sha=$after_sha" >> "$GITHUB_OUTPUT"
+
+      - name: WPush sync notice
+        if: env.WPUSH != ''
+        env:
+          CHANGED_PACKAGES: ${{ steps.sync.outputs.changed_packages }}
+          MAIN_PACKAGES: ${{ steps.sync.outputs.main_packages }}
+          BEFORE_SHA: ${{ steps.sync.outputs.before_sha }}
+          AFTER_SHA: ${{ steps.sync.outputs.after_sha }}
+        run: |
+          fmt_list() {
+            if [ -n "$1" ]; then
+              printf '%s' "$1" | tr ',' '\n' | sed 's/^/- /'
+            else
+              echo "（无）"
+            fi
+          }
+          if [ -n "$BEFORE_SHA" ] && [ -n "$AFTER_SHA" ] && [ "$BEFORE_SHA" != "$AFTER_SHA" ]; then
+            RANGE="${BEFORE_SHA:0:8} → ${AFTER_SHA:0:8}"
+          else
+            RANGE="无新提交"
+          fi
+          CONTENT=$(printf '%s\n' \
+            "软件包同步完成，开始编译固件。" \
+            "" \
+            "同步范围：${RANGE}" \
+            "" \
+            "更新的软件包：" \
+            "$(fmt_list "$CHANGED_PACKAGES")" \
+            "" \
+            "主要软件包（已启用且变更）：" \
+            "$(fmt_list "$MAIN_PACKAGES")" \
+            "" \
+            "编译日志：" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
+          curl -sS -X POST 'https://api.wpush.cn/api/v1/send' \
+            --data-urlencode "apikey=${WPUSH}" \
+            --data-urlencode "title=软件包同步完成，开始编译" \
+            --data-urlencode "content=${CONTENT}" \
+            -o /dev/null -w "WPush HTTP %{http_code}\n" || true
+
   check:
     runs-on: ubuntu-latest
-    name: Check upstream updates
+    name: Resolve variants
     outputs:
-      changed_packages: ${{ steps.check.outputs.changed_packages }}
       variants: ${{ steps.variants.outputs.variants }}
     steps:
-      - name: Check openwrt-packages commits
-        id: check
-        run: |
-          COMMITS_JSON=$(curl -s -H "Authorization: token ${{ secrets.TOKEN_OPENWRT }}" \
-            "https://api.github.com/repos/AspirantH/openwrt-packages/commits?per_page=2")
-
-          latest_sha=$(echo "$COMMITS_JSON" | jq -r '.[0].sha // empty')
-          prev_sha=$(echo "$COMMITS_JSON"   | jq -r '.[1].sha // empty')
-          echo "latest_sha=$latest_sha"
-          echo "prev_sha=$prev_sha"
-
-          CHANGED_PACKAGES=""
-          if [ "${{ github.event_name }}" == "repository_dispatch" ] && [ -n "$prev_sha" ]; then
-            COMPARE_JSON=$(curl -s -H "Authorization: token ${{ secrets.TOKEN_OPENWRT }}" \
-              "https://api.github.com/repos/AspirantH/openwrt-packages/compare/${prev_sha}...${latest_sha}")
-
-            CHANGED_PACKAGES=$(echo "$COMPARE_JSON" | \
-              jq -r '.files[]?.filename // empty' | \
-              awk -F'/' 'NF>1 {print $1}' | \
-              sort -u | \
-              head -20)
-
-            if [ -z "$CHANGED_PACKAGES" ]; then
-              CHANGED_PACKAGES=$(echo "$COMPARE_JSON" | \
-                jq -r '.files[]?.filename // empty' | head -10 | sed 's/^/- /')
-              [ -z "$CHANGED_PACKAGES" ] && CHANGED_PACKAGES="（Compare API 未返回变更文件，可能提交范围过大或权限不足）"
-            fi
-
-            PKG_LIST=$(echo "$CHANGED_PACKAGES" | sed 's/^/- /')
-            COMMIT_URL="https://github.com/AspirantH/openwrt-packages/compare/${prev_sha}...${latest_sha}"
-
-            CONTENT=$(printf '%s\n' \
-              "软件仓库有新的提交，已触发 OpenWrt 编译。" \
-              "" \
-              "仓库：AspirantH/openwrt-packages" \
-              "范围：${prev_sha:0:8} → ${latest_sha:0:8}" \
-              "" \
-              "更新的软件包：" \
-              "${PKG_LIST}" \
-              "" \
-              "代码提交对比：" \
-              "${COMMIT_URL}" \
-              "" \
-              "编译日志：" \
-              "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
-
-            curl -sS -X POST 'https://api.wpush.cn/api/v1/send' \
-              --data-urlencode "apikey=${{ secrets.WPUSH }}" \
-              --data-urlencode "title=软件包更新，触发 OpenWrt 编译" \
-              --data-urlencode "content=${CONTENT}" \
-              -o /dev/null -w "WPush HTTP %{http_code}\n" || true
-          fi
-
-          PKGS_ONE_LINE=$(printf '%s' "$CHANGED_PACKAGES" | tr '\n' ',' | sed 's/,$//')
-          echo "changed_packages=${PKGS_ONE_LINE}" >> $GITHUB_OUTPUT
-
       - name: Resolve variants
         id: variants
         env:
@@ -136,7 +186,7 @@ jobs:
           fi
 
   build:
-    needs: check
+    needs: [check, sync-packages]
     runs-on: ubuntu-latest
     name: Build ${{matrix.target}} (${{matrix.variant}})
     strategy:
@@ -146,7 +196,7 @@ jobs:
       # 在 Free disk space 释放后的可用空间之内，故不再串行排队。
       max-parallel: 2
       matrix:
-        target: ["${{ github.event.client_payload.target || 'x86_64' }}"]
+        target: ["x86_64"]
         variant: ${{ fromJson(needs.check.outputs.variants) }}
 
     steps:
@@ -221,7 +271,7 @@ jobs:
         env:
           INPUT_BUILD_ISO: ${{ github.event.inputs.build_iso }}
         run: |
-          # workflow_dispatch 的布尔输入；repository_dispatch 没有该输入，保持原有行为（构建 ISO）
+          # workflow_dispatch 的布尔输入；未传或 true 时构建 ISO
           if [ "${INPUT_BUILD_ISO}" = "false" ]; then
             echo "BUILD_ISO=false" >> "$GITHUB_ENV"
             echo "本次构建：不生成 ISO"
@@ -234,12 +284,7 @@ jobs:
         run: |
           echo "date2=$(date +'%m/%d %Y')" >> $GITHUB_ENV
 
-          case "${{ github.event_name }}" in
-            workflow_dispatch)   TRIGGER_SUFFIX="-manual" ;;
-            repository_dispatch) TRIGGER_SUFFIX="-external" ;;
-            *)                   TRIGGER_SUFFIX="" ;;
-          esac
-          TRIGGER_SUFFIX="${TRIGGER_SUFFIX}${VARIANT_SUFFIX}"
+          TRIGGER_SUFFIX="-manual${VARIANT_SUFFIX}"
           echo "TRIGGER_SUFFIX=${TRIGGER_SUFFIX}" >> $GITHUB_ENV
           echo "Trigger suffix: ${TRIGGER_SUFFIX}"
 
@@ -505,11 +550,7 @@ jobs:
           sort -u -o "$APPS_FILE" "$APPS_FILE"
           sort -u -o "$THEMES_FILE" "$THEMES_FILE"
 
-          case "${GITHUB_EVENT_NAME}" in
-            workflow_dispatch)   TRIGGER_DESC="手动触发（workflow_dispatch）" ;;
-            repository_dispatch) TRIGGER_DESC="定制源更新自动触发（repository_dispatch）" ;;
-            *)                   TRIGGER_DESC="${GITHUB_EVENT_NAME}" ;;
-          esac
+          TRIGGER_DESC="手动触发（workflow_dispatch）"
 
           if [ "${COMMON_ONLY}" = "true" ]; then
             VARIANT_DESC="通用版（仅通用配置）"
@@ -1032,7 +1073,8 @@ jobs:
         continue-on-error: true
         if: env.WPUSH
         env:
-          CHANGED_PACKAGES: ${{ needs.check.outputs.changed_packages }}
+          CHANGED_PACKAGES: ${{ needs.sync-packages.outputs.changed_packages }}
+          MAIN_PACKAGES: ${{ needs.sync-packages.outputs.main_packages }}
         run: |
           if [[ "${{ steps.compile.outcome }}" == "success" && -n "${{ env.RELEASE_FILE }}" ]]; then
             FILENAME=$(basename "${{ env.RELEASE_FILE }}")
@@ -1088,10 +1130,13 @@ jobs:
             ASSET_LABEL="${FILENAME}"
             [ "${COMMON_ONLY}" = "true" ] || ASSET_LABEL="${FILENAME}.7z（7z 加密，解压密码同 etc.7z）"
 
-            CHANGED_PKGS_LIST="（本次无软件包变更）"
-            if [[ -n "${CHANGED_PACKAGES:-}" ]]; then
-              CHANGED_PKGS_LIST=$(echo "$CHANGED_PACKAGES" | tr ',' '\n' | sed 's/^/- /')
-            fi
+            fmt_list() {
+              if [ -n "$1" ]; then
+                printf '%s' "$1" | tr ',' '\n' | sed 's/^/- /'
+              else
+                echo "（无）"
+              fi
+            }
 
             MSG=$(printf '%s\n' \
               "OpenWrt 编译完成" \
@@ -1104,8 +1149,11 @@ jobs:
               "" \
               "固件下载：${DOWNLOAD_LINK}" \
               "" \
-              "变更的软件包：" \
-              "${CHANGED_PKGS_LIST}" \
+              "更新的软件包：" \
+              "$(fmt_list "${CHANGED_PACKAGES:-}")" \
+              "" \
+              "主要软件包（已启用且变更）：" \
+              "$(fmt_list "${MAIN_PACKAGES:-}")" \
               "" \
               "定制插件（AspirantH 源）：" \
               "${PLUGIN_LIST}")
