@@ -56,8 +56,7 @@ jobs:
     runs-on: ubuntu-latest
     name: Sync packages feed
     outputs:
-      changed_packages: ${{ steps.sync.outputs.changed_packages }}
-      main_packages: ${{ steps.sync.outputs.main_packages }}
+      packages: ${{ steps.sync.outputs.packages }}
     steps:
       - name: Checkout
         uses: actions/checkout@main
@@ -104,29 +103,26 @@ jobs:
           [ "${state#* }" = "success" ] || { echo "::error::软件包同步失败: $state"; exit 1; }
 
           after_sha=$(curl -sf -H "Authorization: token $TOKEN" "$API/commits?per_page=1" | jq -r '.[0].sha // empty')
-          changed_packages=""
-          main_packages=""
+          packages=""
           if [ -n "$before_sha" ] && [ -n "$after_sha" ] && [ "$before_sha" != "$after_sha" ]; then
             changed_packages=$(curl -sf -H "Authorization: token $TOKEN" \
               "$API/compare/${before_sha}...${after_sha}?per_page=100" | \
               jq -r '.files[]?.filename // empty' | awk -F'/' 'NF>1 && $1 !~ /^\./ {print $1}' | sort -u | head -30)
-            # 主要软件包：本次更新且已在 .config 中启用的包
+            # 只保留本次更新且已启用的软件包
             if [ -n "$changed_packages" ]; then
-              main_packages=$(printf '%s\n' "$changed_packages" | while read -r pkg; do
+              packages=$(printf '%s\n' "$changed_packages" | while read -r pkg; do
                 grep -qx "CONFIG_PACKAGE_${pkg}=y" devices/common/.config && echo "$pkg"
               done)
             fi
           fi
-          echo "changed_packages=$(printf '%s' "$changed_packages" | tr '\n' ',' | sed 's/,$//')" >> "$GITHUB_OUTPUT"
-          echo "main_packages=$(printf '%s' "$main_packages" | tr '\n' ',' | sed 's/,$//')" >> "$GITHUB_OUTPUT"
+          echo "packages=$(printf '%s' "$packages" | tr '\n' ',' | sed 's/,$//')" >> "$GITHUB_OUTPUT"
           echo "before_sha=$before_sha" >> "$GITHUB_OUTPUT"
           echo "after_sha=$after_sha" >> "$GITHUB_OUTPUT"
 
       - name: WPush sync notice
         if: env.WPUSH != ''
         env:
-          CHANGED_PACKAGES: ${{ steps.sync.outputs.changed_packages }}
-          MAIN_PACKAGES: ${{ steps.sync.outputs.main_packages }}
+          PACKAGES: ${{ steps.sync.outputs.packages }}
           BEFORE_SHA: ${{ steps.sync.outputs.before_sha }}
           AFTER_SHA: ${{ steps.sync.outputs.after_sha }}
         run: |
@@ -147,11 +143,8 @@ jobs:
             "" \
             "同步范围：${RANGE}" \
             "" \
-            "更新的软件包：" \
-            "$(fmt_list "$CHANGED_PACKAGES")" \
-            "" \
-            "主要软件包（已启用且变更）：" \
-            "$(fmt_list "$MAIN_PACKAGES")" \
+            "软件包：" \
+            "$(fmt_list "$PACKAGES")" \
             "" \
             "编译日志：" \
             "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
@@ -1073,8 +1066,7 @@ jobs:
         continue-on-error: true
         if: env.WPUSH
         env:
-          CHANGED_PACKAGES: ${{ needs.sync-packages.outputs.changed_packages }}
-          MAIN_PACKAGES: ${{ needs.sync-packages.outputs.main_packages }}
+          PACKAGES: ${{ needs.sync-packages.outputs.packages }}
         run: |
           if [[ "${{ steps.compile.outcome }}" == "success" && -n "${{ env.RELEASE_FILE }}" ]]; then
             FILENAME=$(basename "${{ env.RELEASE_FILE }}")
@@ -1149,11 +1141,8 @@ jobs:
               "" \
               "固件下载：${DOWNLOAD_LINK}" \
               "" \
-              "更新的软件包：" \
-              "$(fmt_list "${CHANGED_PACKAGES:-}")" \
-              "" \
-              "主要软件包（已启用且变更）：" \
-              "$(fmt_list "${MAIN_PACKAGES:-}")" \
+              "软件包：" \
+              "$(fmt_list "${PACKAGES:-}")" \
               "" \
               "定制插件（AspirantH 源）：" \
               "${PLUGIN_LIST}")
