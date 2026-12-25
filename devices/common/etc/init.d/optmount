@@ -1,48 +1,21 @@
 #!/bin/sh /etc/rc.common
 # 在其它服务启动之前，把剩余 ext4 分区中空间最大的一个挂载到 /opt。
-# 首次刷机冷启动时块设备可能尚未扫描完成，因此等待并重试；绝不挂载到 /mnt/*。
+# START=15 保证早于所有 S50/S99 服务；只挂 /opt，不挂到 /mnt/*。
 START=15
 STOP=90
-LOCK=/tmp/.optmount.lock
 
-root_device() {
-	local r
-
-	r=$(readlink -f /dev/root 2>/dev/null)
-	case "$r" in
-	/dev/*)
-		echo "$r"
-		return
-		;;
-	esac
-
-	r=$(sed -n 's/.*[ 	]root=\([^ 	]*\).*/\1/p' /proc/cmdline)
-	case "$r" in
-	UUID=*)        blkid -U "${r#UUID=}" 2>/dev/null ;;
-	PARTUUID=*)    blkid -t "PARTUUID=${r#PARTUUID=}" -o device 2>/dev/null | head -n 1 ;;
-	/dev/*)        readlink -f "$r" 2>/dev/null ;;
-	esac
-}
-
-# /sys/block/<disk>/<part>/size 的单位是 512 字节扇区；dm/loop 等无此文件时退回 lsblk
 part_size() {
-	local dev=${1#/dev/} disk size bytes
+	local dev=${1#/dev/} disk
 
 	disk=$(printf '%s' "$dev" | sed -E 's/(p?)[0-9]+$//')
-	size=$(cat "/sys/block/$disk/$dev/size" 2>/dev/null)
-	if [ -z "$size" ] || [ "$size" = "0" ]; then
-		if command -v lsblk >/dev/null 2>&1; then
-			bytes=$(lsblk -b -dn -o SIZE "$1" 2>/dev/null || echo 0)
-			size=$(( ${bytes:-0} / 512 ))
-		fi
-	fi
-	printf '%s' "${size:-0}"
+	cat "/sys/block/$disk/$dev/size" 2>/dev/null || echo 0
 }
 
-# 排除根分区、overlay 分区、/rom、/boot 等系统分区，避免把 rootfs 挂到 /opt
+# 排除根分区以及 /、/rom、/overlay、/boot 所在分区，避免误挂 rootfs
 is_system_part() {
-	local p=$1 m src
+	local root=$1 p=$2 m src
 
+	[ "$p" = "$root" ] && return 0
 	for m in / /rom /overlay /boot /boot/efi; do
 		src=$(awk -v mp="$m" '$2==mp {print $1; exit}' /proc/mounts)
 		[ "$src" = "$p" ] && return 0
@@ -50,59 +23,41 @@ is_system_part() {
 	return 1
 }
 
-# 列出所有可用候选分区（调用方保证 root 已设置）
 candidate_parts() {
-	local p
+	local root=$1 p
 
 	for p in $(blkid -t TYPE=ext4 -o device 2>/dev/null); do
-		[ -n "$root" ] && [ "$p" = "$root" ] && continue
-		[ "$p" = "/dev/root" ] && continue
-		is_system_part "$p" && continue
-		echo "$p"
+		is_system_part "$root" "$p" || echo "$p"
 	done
 }
 
-mount_opt() {
+start() {
 	local root target best=0 part size cur_mount opt_src i
 
-	root=$(root_device)
-	[ -n "$root" ] && root=$(readlink -f "$root" 2>/dev/null)
+	root=$(readlink -f /dev/root 2>/dev/null)
 
-	# 等待内核分区扫描与 blkid 探测就绪，直到出现非系统 ext4 分区（最多 15 秒）；
-	# 连续 5 秒没有新分区则提前退出，避免无数据盘的系统（如公共版 ISO）每次启动白等
+	# 首次刷机冷启动时分区扫描尚未完成，等待非系统 ext4 出现（最多 10 秒）
 	i=0
-	stable=0
-	prev_parts="__init__"
-	while [ "$i" -lt 15 ]; do
-		cur_parts=$(candidate_parts)
-		[ -n "$cur_parts" ] && break
+	while [ "$i" -lt 10 ]; do
+		[ -n "$(candidate_parts "$root")" ] && break
 		command -v block >/dev/null 2>&1 && block scan >/dev/null 2>&1
 		command -v udevadm >/dev/null 2>&1 && udevadm settle -t 1 >/dev/null 2>&1
-		if [ "$cur_parts" = "$prev_parts" ]; then
-			stable=$((stable + 1))
-			[ "$stable" -ge 5 ] && break
-		else
-			stable=0
-			prev_parts=$cur_parts
-		fi
 		i=$((i + 1))
 		sleep 1
 	done
 
-	target=""
-	best=0
-	for part in $(candidate_parts); do
+	for part in $(candidate_parts "$root"); do
 		size=$(part_size "$part")
 		[ "${size:-0}" -gt "$best" ] || continue
 		best=$size
 		target=$part
 	done
-	[ -n "$target" ] || return 1
+	[ -n "$target" ] || return 0
 
 	opt_src=$(awk '$2=="/opt" {print $1; exit}' /proc/mounts)
 	[ "$opt_src" = "$target" ] && return 0
 
-	# 若目标分区已被自动挂载到 /mnt/* 等位置，先卸载再挂到 /opt
+	# 若已被自动挂载到 /mnt/*，先卸载再只挂到 /opt
 	cur_mount=$(awk -v p="$target" '$1==p {print $2; exit}' /proc/mounts)
 	[ -n "$cur_mount" ] && [ "$cur_mount" != "/opt" ] && umount "$cur_mount" 2>/dev/null
 
@@ -110,38 +65,9 @@ mount_opt() {
 		umount /opt || return 1
 	fi
 	mkdir -p /opt
-	mount -t ext4 "$target" /opt || return 1
-	logger -t optmount "mounted $target -> /opt (${best} sectors)"
-	return 0
-}
-
-# 防止 S15 启动与 rc.local 兜底并发重复挂载
-acquire_lock() {
-	local pid
-
-	if [ -f "$LOCK" ]; then
-		pid=$(cat "$LOCK" 2>/dev/null)
-		[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 1
-		rm -f "$LOCK"
-	fi
-	echo $$ > "$LOCK"
-	return 0
-}
-
-release_lock() {
-	[ -f "$LOCK" ] && [ "$(cat "$LOCK" 2>/dev/null)" = "$$" ] && rm -f "$LOCK"
-}
-
-start() {
-	acquire_lock || return 0
-	trap 'release_lock' EXIT INT TERM
-	mount_opt || logger -t optmount "no ext4 partition mounted to /opt"
-	release_lock
-	trap - EXIT INT TERM
+	mount -t ext4 "$target" /opt && logger -t optmount "mounted $target -> /opt (${best} sectors)"
 }
 
 stop() {
-	if mountpoint -q /opt 2>/dev/null; then
-		umount /opt
-	fi
+	mountpoint -q /opt 2>/dev/null && umount /opt
 }

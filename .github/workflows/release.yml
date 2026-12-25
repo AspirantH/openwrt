@@ -298,7 +298,7 @@ jobs:
 
           mkdir -p files/etc/uci-defaults files/etc/rc.d
           cp -rf devices/common/etc/. files/etc/
-          # 在 openlist/gately/ttyd/verysync 等所有 S99 服务之前挂载 /opt（公共版与个人版共用）
+          # 在其它服务启动前挂载 /opt（公共版与个人版共用）
           chmod +x files/etc/init.d/optmount
           ln -sf ../init.d/optmount files/etc/rc.d/S15optmount
           [ "${COMMON_ONLY}" != "true" ] || cp -f devices/common/99-base files/etc/uci-defaults/

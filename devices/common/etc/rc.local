@@ -1,7 +1,3 @@
 #!/bin/sh
 rm -f /etc/init.d/led
-
-# /opt 主挂载已由 /etc/init.d/optmount (S15) 在其它服务启动前完成；
-# 这里仅作为块设备迟到时的幂等兜底，不影响已挂载的 /opt。
-[ -x /etc/init.d/optmount ] && /etc/init.d/optmount start
 exit 0
