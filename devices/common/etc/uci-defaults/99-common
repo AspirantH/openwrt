@@ -130,4 +130,28 @@ uci -q set sqm.eth1.squash_ingress='1'
 uci -q set sqm.eth1.overhead='34'
 
 uci commit
+
+# 个人版的 /etc/config/ttyd 是 ssl '1'，证书 /etc/ssl.crt、/etc/ssl.key 由 gately 的 ssl
+# 模块在运行期申请/部署（gately.init 也是 START=99，证书申请是异步的；其 deploy 脚本只
+# reload uhttpd、重启 verysync，不保证每次都重启 ttyd）。首次启动时证书尚未落盘，ttyd
+# 抢先启动会因读不到证书而退出，且 ttyd.init 没有 procd_set_param respawn，之后也不会被
+# 拉起 —— 表现为 7681 一直"拒绝连接"，手工 restart 才恢复。
+# 这里在后台等证书落盘稳定后再拉起 ttyd，作为不依赖 gately 内部行为的兜底。
+# 公共版该选项是 ssl '0'（99-base 设置），不进入这段逻辑。
+[ "$(uci -q get ttyd.@ttyd[0].ssl)" = "1" ] && {
+	(
+		prev=""
+		for _ in $(seq 1 90); do
+			crt="$(wc -c </etc/ssl.crt 2>/dev/null)"
+			key="$(wc -c </etc/ssl.key 2>/dev/null)"
+			if [ -n "$crt" ] && [ -n "$key" ] && [ "$crt" -gt 0 ] && [ "$key" -gt 0 ]; then
+				cur="$crt/$key"
+				[ "$cur" = "$prev" ] && break
+				prev="$cur"
+			fi
+			sleep 2
+		done
+		/etc/init.d/ttyd restart
+	) &
+}
 exit 0

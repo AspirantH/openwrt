@@ -41,6 +41,7 @@ uci -q set uhttpd.main.redirect_https='0'
 uci -q set uhttpd.main.max_requests='50'
 uci -q set uhttpd.main.max_connections='100'
 uci -q set uhttpd.main.script_timeout='3600'
+uci -q delete ttyd.@ttyd[0].interface
 uci -q set ttyd.@ttyd[0].ssl='0'
 
 uci commit
