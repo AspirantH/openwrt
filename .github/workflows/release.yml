@@ -42,6 +42,11 @@ on:
         options:
           - opkg
           - apk
+      build_iso:
+        description: '构建可引导 ISO 镜像（关闭可省磁盘与时间）'
+        required: false
+        default: true
+        type: boolean
   repository_dispatch:
     types: [packages-updated]
 
@@ -211,6 +216,19 @@ jobs:
           sudo timedatectl set-timezone "Asia/Shanghai"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config --global user.name "github-actions[bot]"
+
+      - name: Resolve build options
+        env:
+          INPUT_BUILD_ISO: ${{ github.event.inputs.build_iso }}
+        run: |
+          # workflow_dispatch 的布尔输入；repository_dispatch 没有该输入，保持原有行为（构建 ISO）
+          if [ "${INPUT_BUILD_ISO}" = "false" ]; then
+            echo "BUILD_ISO=false" >> "$GITHUB_ENV"
+            echo "本次构建：不生成 ISO"
+          else
+            echo "BUILD_ISO=true" >> "$GITHUB_ENV"
+            echo "本次构建：生成 ISO"
+          fi
 
       - name: Get current date
         run: |
@@ -496,6 +514,16 @@ jobs:
             VARIANT_DESC="个人版（通用配置 + 个人配置）"
           fi
 
+          if [ "${BUILD_ISO}" = "true" ]; then
+            if [ "${COMMON_ONLY}" = "true" ]; then
+              ISO_DESC="已启用（原始 ISO，构建成功时随 Release 发布）"
+            else
+              ISO_DESC="已启用（加密的 \`.iso.7z\`，构建成功时随 Release 发布）"
+            fi
+          else
+            ISO_DESC="未启用（build_iso=false）"
+          fi
+
           NOTES="${GITHUB_WORKSPACE}/release_notes.md"
           {
             echo "## 固件信息"
@@ -508,6 +536,7 @@ jobs:
             echo "| OpenWrt 版本 | \`${OW_TAG}\` |"
             echo "| 包管理器 | \`${PKG_TAG}\` |"
             echo "| Rootfs 大小 | ${ROOTFS_INFO} |"
+            echo "| ISO 镜像 | ${ISO_DESC} |"
             echo "| 固件变体 | ${VARIANT_DESC} |"
             echo "| 触发方式 | ${TRIGGER_DESC} |"
             echo ""
@@ -533,13 +562,23 @@ jobs:
             echo "| package_manager | \`${INPUT_PKG_MANAGER:-未指定（按 .config）}\` |"
             echo "| rootfs_gb | \`${INPUT_ROOTFS_GB:-未指定（按 .config）}\` |"
             echo "| extra_packages | \`${INPUT_EXTRA_PACKAGES:-未指定}\` |"
+            echo "| build_iso | \`${BUILD_ISO}\` |"
             echo ""
             echo "### 使用说明"
             echo ""
             echo "- 默认管理地址：<https://10.0.0.1>（WAN 口为 \`eth0\`，其余网口桥接进 LAN）"
             if [ "${COMMON_ONLY}" != "true" ]; then
               echo "- 个人版镜像 / ISO 在 Release 中以 7z 加密包（\`.7z\` 后缀）发布，解压密码与个人配置 \`etc.7z\` 相同"
-              echo "- 未加密的原始 \`.img.gz\` 仅通过 WebDAV 分发；ISO 只以加密的 \`.iso.7z\` 形式保留在 Release"
+              echo "- 未加密的原始 \`.img.gz\` 仅通过 WebDAV 分发"
+            fi
+            if [ "${BUILD_ISO}" = "true" ]; then
+              if [ "${COMMON_ONLY}" = "true" ]; then
+                echo "- ISO 为原始镜像，构建成功时随 Release 发布"
+              else
+                echo "- ISO 只以加密的 \`.iso.7z\` 形式保留在 Release"
+              fi
+            else
+              echo "- 本次关闭了 ISO 构建（build_iso=false），不会生成或发布 ISO"
             fi
           } > "$NOTES"
 
@@ -679,7 +718,7 @@ jobs:
 
       - name: Prepare ISO generation
         id: prepare-iso
-        if: env.RELEASE_FILE != ''
+        if: env.RELEASE_FILE != '' && env.BUILD_ISO == 'true'
         run: |
           set -e
           cd "${{ env.RELEASE_DIR }}"
@@ -704,7 +743,7 @@ jobs:
           echo "ISO 文件名: $ISO_NAME"
 
       - name: Build ISO
-        if: env.RELEASE_FILE != ''
+        if: env.RELEASE_FILE != '' && env.BUILD_ISO == 'true'
         continue-on-error: true
         uses: AspirantH/openwrt-iso@v2
         with:
@@ -713,7 +752,7 @@ jobs:
           OUTPUT_ISO_NAME: "${{ env.ISO_NAME }}"
 
       - name: Verify ISO
-        if: env.RELEASE_FILE != ''
+        if: env.RELEASE_FILE != '' && env.BUILD_ISO == 'true'
         run: |
           echo "output 目录内容："
           ls -lah "${{ github.workspace }}/output/" || true
@@ -722,7 +761,7 @@ jobs:
             echo "::warning::ISO 未生成: $ISO_PATH（将仅发布固件）"
           else
             echo "✅ ISO 生成成功: $ISO_PATH"
-            echo "ISO 大小: $(numfmt --to=iec $(stat -c%s "$ISO_PATH"))"
+            echo "ISO 大小: $(numfmt --to=iec "$(stat -c%s "$ISO_PATH")")"
           fi
           # 解压出来的原始镜像只用于生成 ISO，及时清理以给 4GB rootfs 预留磁盘空间
           IMG_PATH="${{ steps.prepare-iso.outputs.IMG_PATH }}"
@@ -737,9 +776,20 @@ jobs:
         if: env.RELEASE_FILE != ''
         env:
           PASS: ${{ secrets.DB_PASSWORD }}
-          ISO_PATH: ${{ github.workspace }}/output/${{ env.ISO_NAME }}
         run: |
           set -euo pipefail
+
+          # ISO 未构建（build_iso=false）时 ISO_NAME 不存在，这里显式留空而不是拼出 output/ 目录
+          ISO_PATH=""
+          if [ "${BUILD_ISO}" = "true" ] && [ -n "${ISO_NAME:-}" ]; then
+            ISO_PATH="${{ github.workspace }}/output/${ISO_NAME}"
+            if [ ! -f "$ISO_PATH" ]; then
+              echo "::warning::build_iso=true 但未找到 ISO：${ISO_PATH}（将只发布固件）"
+              ISO_PATH=""
+            fi
+          else
+            echo "build_iso=${BUILD_ISO}，跳过 ISO 资产"
+          fi
 
           ASSETS=""
           add_asset() {
@@ -749,10 +799,17 @@ jobs:
               ASSETS="$1"
             fi
           }
+          encrypt_asset() {
+            local src="$1"
+            7z a -t7z -mx=1 -mhe=on -y -bd -p"${PASS}" "${src}.7z" "$src" > /dev/null
+            7z t -p"${PASS}" "${src}.7z" > /dev/null
+            echo "已生成加密包: ${src}.7z ($(numfmt --to=iec "$(stat -c%s "${src}.7z")"))"
+            add_asset "${src}.7z"
+          }
 
           if [ "${COMMON_ONLY}" = "true" ]; then
             add_asset "${RELEASE_FILE}"
-            if [ -f "${ISO_PATH}" ]; then
+            if [ -n "$ISO_PATH" ]; then
               add_asset "${ISO_PATH}"
             fi
           else
@@ -761,14 +818,10 @@ jobs:
               exit 1
             fi
             # 个人版：原始 img.gz / ISO 不再发布，统一用 7z 加密（密码与个人配置 etc.7z 相同）
-            for src in "${RELEASE_FILE}" "${ISO_PATH}"; do
-              [ -f "$src" ] || continue
-              7z a -t7z -mx=1 -mhe=on -y -bd -p"${PASS}" "${src}.7z" "$src" > /dev/null
-              7z t -p"${PASS}" "${src}.7z" > /dev/null
-              size_h="$(numfmt --to=iec "$(stat -c%s "${src}.7z")")"
-              echo "已生成加密包: ${src}.7z (${size_h})"
-              add_asset "${src}.7z"
-            done
+            encrypt_asset "${RELEASE_FILE}"
+            if [ -n "$ISO_PATH" ]; then
+              encrypt_asset "${ISO_PATH}"
+            fi
           fi
 
           {
@@ -985,29 +1038,42 @@ jobs:
               ASSET_PATH="${ASSET_PATH}.7z"
             fi
             FILESIZE=$(du -h "$ASSET_PATH" | cut -f1)
-            ISO_FILENAME="${{ env.ISO_NAME }}"
-            ISO_ASSET_PATH="${{ github.workspace }}/output/${{ env.ISO_NAME }}"
-            ISO_LABEL="${ISO_FILENAME}"
-            ISO_FILESIZE="N/A"
-            if [ -f "${ISO_ASSET_PATH}.7z" ]; then
-              ISO_LABEL="${ISO_FILENAME}.7z（7z 加密）"
-              ISO_FILESIZE=$(du -h "${ISO_ASSET_PATH}.7z" | cut -f1)
-            elif [ -f "${ISO_ASSET_PATH}" ]; then
-              ISO_FILESIZE=$(du -h "${ISO_ASSET_PATH}" | cut -f1)
+            ISO_LABEL=""
+            ISO_FILESIZE=""
+            ISO_DOWNLOAD_LINK=""
+            if [ "${BUILD_ISO}" = "true" ]; then
+              ISO_FILENAME="${{ env.ISO_NAME }}"
+              ISO_ASSET_PATH="${{ github.workspace }}/output/${{ env.ISO_NAME }}"
+              ISO_LABEL="${ISO_FILENAME}"
+              ISO_FILESIZE="N/A"
+              if [ -f "${ISO_ASSET_PATH}.7z" ]; then
+                ISO_LABEL="${ISO_FILENAME}.7z（7z 加密）"
+                ISO_FILESIZE=$(du -h "${ISO_ASSET_PATH}.7z" | cut -f1)
+              elif [ -f "${ISO_ASSET_PATH}" ]; then
+                ISO_FILESIZE=$(du -h "${ISO_ASSET_PATH}" | cut -f1)
+              fi
             fi
 
             RELEASE_URL="${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ env.OW_TAG }}${{ env.VARIANT_SUFFIX }}"
             if [[ "${{ steps.upload-webdav.outcome }}" == "success" ]]; then
-              UPLOAD_STATUS="WebDAV 上传成功（仅原始 img.gz）；ISO 见 Release 的 7z"
+              UPLOAD_STATUS="WebDAV 上传成功（仅原始 img.gz）"
               PUBLIC_PREFIX="${WEBDAV_PUBLIC_URL:-${{ secrets.WEBDAV_URL }}}"
               DL_NAME=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$FILENAME")
               DOWNLOAD_LINK="${PUBLIC_PREFIX}/${{ env.WEBDAV_SUBDIR }}${DL_NAME}"
-              ISO_DOWNLOAD_LINK="${RELEASE_URL}"
             else
               UPLOAD_STATUS="已发布至 GitHub Release"
               [ "${COMMON_ONLY}" = "true" ] || UPLOAD_STATUS="WebDAV 上传失败（已发布至 GitHub Release）"
               DOWNLOAD_LINK="${RELEASE_URL}"
+            fi
+
+            if [ "${BUILD_ISO}" != "true" ]; then
+              ISO_LINES="ISO：本次未构建（build_iso=false）"
+            elif [ "${ISO_FILESIZE}" = "N/A" ]; then
+              ISO_LINES="ISO：构建失败，未随 Release 发布"
+            else
+              ISO_LINES="ISO 文件：${ISO_LABEL} (${ISO_FILESIZE})"
               ISO_DOWNLOAD_LINK="${RELEASE_URL}"
+              ISO_LINES="${ISO_LINES}"$'\n'"ISO 下载：${ISO_DOWNLOAD_LINK}"
             fi
 
             if [[ -n "${CUSTOM_APPS:-}" ]]; then
@@ -1030,11 +1096,10 @@ jobs:
               "设备：${{ matrix.target }}" \
               "编译日期：${{ env.date2 }}" \
               "固件文件：${ASSET_LABEL} (${FILESIZE})" \
-              "ISO 文件：${ISO_LABEL} (${ISO_FILESIZE})" \
+              "${ISO_LINES}" \
               "上传状态：${UPLOAD_STATUS}" \
               "" \
               "固件下载：${DOWNLOAD_LINK}" \
-              "ISO 下载：${ISO_DOWNLOAD_LINK}" \
               "" \
               "变更的软件包：" \
               "${CHANGED_PKGS_LIST}" \
