@@ -520,9 +520,20 @@ jobs:
             ROOTFS_INFO="未设置"
           fi
 
-          # 本次构建实际启用的软件包
+          # 本次构建实际启用的软件包与主题（取 .config 与软件包仓库提供包的交集）
           PACKAGES_FILE="$(mktemp)"
-          sed -n 's/^CONFIG_PACKAGE_\(.*\)=y$/\1/p' .config | sort -u > "$PACKAGES_FILE"
+          THEMES_FILE="$(mktemp)"
+          for link in package/feeds/AspirantH/*; do
+            [ -e "$link" ] || continue
+            pkg="$(basename "$link")"
+            grep -qx "CONFIG_PACKAGE_${pkg}=y" .config || continue
+            case "$pkg" in
+              luci-theme-*) printf '%s\n' "${pkg#luci-theme-}" >> "$THEMES_FILE" ;;
+              *)            printf '%s\n' "$pkg" >> "$PACKAGES_FILE" ;;
+            esac
+          done
+          sort -u -o "$PACKAGES_FILE" "$PACKAGES_FILE"
+          sort -u -o "$THEMES_FILE" "$THEMES_FILE"
 
           TRIGGER_DESC="手动触发（workflow_dispatch）"
 
@@ -557,11 +568,15 @@ jobs:
             echo "### 软件包"
             echo ""
             if [ -s "$PACKAGES_FILE" ]; then
-              echo "共 $(wc -l < "$PACKAGES_FILE") 个："
-              echo ""
               sed 's/^/- /' "$PACKAGES_FILE"
             else
               echo "本次构建未启用软件包。"
+            fi
+            if [ -s "$THEMES_FILE" ]; then
+              echo ""
+              echo "### 主题"
+              echo ""
+              sed 's/^/- /' "$THEMES_FILE"
             fi
             echo ""
             echo "### 本次构建参数"
@@ -588,7 +603,7 @@ jobs:
 
           cat "$NOTES"
           cat "$NOTES" >> "$GITHUB_STEP_SUMMARY"
-          rm -f "$PACKAGES_FILE"
+          rm -f "$PACKAGES_FILE" "$THEMES_FILE"
 
       - name: Cache
         id: cache
