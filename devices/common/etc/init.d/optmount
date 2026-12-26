@@ -4,18 +4,6 @@
 START=15
 STOP=90
 
-. /lib/functions.sh
-
-cleanup_fstab_entry() {
-	local cfg="$1" t
-
-	config_get t "$cfg" target
-	if [ "$t" = "/mnt/$CLEANUP_DEV" ]; then
-		uci -q delete "fstab.$cfg"
-		CLEANUP_CHANGED=1
-	fi
-}
-
 part_size() {
 	local dev=${1#/dev/} disk
 
@@ -77,17 +65,7 @@ start() {
 		umount /opt || return 1
 	fi
 	mkdir -p /opt
-	mount -t ext4 "$target" /opt && {
-		logger -t optmount "mounted $target -> /opt (${best} sectors)"
-
-		# 清理 block detect 为该分区生成的 /mnt/<设备名> 配置段
-		CLEANUP_DEV=${target#/dev/}
-		CLEANUP_CHANGED=0
-		config_load fstab
-		config_foreach cleanup_fstab_entry mount
-		[ "$CLEANUP_CHANGED" = "1" ] && uci -q commit fstab
-		return 0
-	}
+	mount -t ext4 "$target" /opt && logger -t optmount "mounted $target -> /opt (${best} sectors)"
 }
 
 stop() {

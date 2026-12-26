@@ -1,0 +1,3 @@
+#!/bin/sh
+# 在 block detect 之前挂载 /opt，使探测结果直接使用 /opt
+/etc/init.d/optmount start || true
