@@ -7,7 +7,7 @@ Signed-off-by: Syrone Wong <wong.syrone@gmail.com>
 ---
  include/libnftnl/expr.h             |   6 +
  include/linux/netfilter/nf_tables.h |  16 +++
- src/Makefile.am                     |   1 +
+ src/Makefile.in                     |   1 +
  src/expr/fullcone.c                 | 167 ++++++++++++++++++++++++++++
  src/expr_ops.c                      |   2 +
  5 files changed, 192 insertions(+)
@@ -54,9 +54,9 @@ Signed-off-by: Syrone Wong <wong.syrone@gmail.com>
   * enum nft_redir_attributes - nf_tables redirect expression netlink attributes
   *
   * @NFTA_REDIR_REG_PROTO_MIN: source register of proto range start (NLA_U32: nft_registers)
---- a/src/Makefile.am
-+++ b/src/Makefile.am
-@@ -56,6 +56,7 @@ libnftnl_la_SOURCES = utils.c		\
+--- a/src/Makefile.in
++++ b/src/Makefile.in
+@@ -463,6 +463,7 @@
  		      expr/target.c	\
  		      expr/tunnel.c	\
  		      expr/masq.c	\
