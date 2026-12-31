@@ -103,18 +103,18 @@ jobs:
           [ "${state#* }" = "success" ] || { echo "::error::软件包同步失败: $state"; exit 1; }
 
           after_sha=$(curl -sf -H "Authorization: token $TOKEN" "$API/commits?per_page=1" | jq -r '.[0].sha // empty')
-          packages=""
-          if [ -n "$before_sha" ] && [ -n "$after_sha" ] && [ "$before_sha" != "$after_sha" ]; then
-            changed_packages=$(curl -sf -H "Authorization: token $TOKEN" \
-              "$API/compare/${before_sha}...${after_sha}?per_page=100" | \
-              jq -r '.files[]?.filename // empty' | awk -F'/' 'NF>1 && $1 !~ /^\./ {print $1}' | sort -u | head -30)
-            # 只保留本次更新且已启用的软件包
-            if [ -n "$changed_packages" ]; then
-              packages=$(printf '%s\n' "$changed_packages" | while read -r pkg; do
-                grep -qx "CONFIG_PACKAGE_${pkg}=y" devices/common/.config && echo "$pkg"
-              done)
-            fi
-          fi
+          # 软件包仓库提供的包目录与 .config 已启用项取交集
+          feed_packages=$(curl -sf -H "Authorization: token $TOKEN" \
+            "$API/contents?ref=${after_sha:-HEAD}" | \
+            jq -r '.[] | select(.type == "dir") | .name' | sed '/^$/d' | sort -u)
+          enabled_file="$(mktemp)"
+          printf '%s\n' "$feed_packages" | while IFS= read -r pkg; do
+            grep -Eq "CONFIG_PACKAGE_${pkg}=[ym]" devices/common/.config && printf '%s\n' "$pkg"
+          done | sort -u > "$enabled_file"
+          # 同时启用 luci-app-xxx 与 xxx 时只显示 xxx
+          packages=$(awk 'NR==FNR { seen[$0]=1; next } /^luci-app-/ { base=substr($0,10); if (seen[base]) next } { print }' \
+            "$enabled_file" "$enabled_file" | sort -u)
+          rm -f "$enabled_file"
           echo "packages=$(printf '%s' "$packages" | tr '\n' ',' | sed 's/,$//')" >> "$GITHUB_OUTPUT"
           echo "before_sha=$before_sha" >> "$GITHUB_OUTPUT"
           echo "after_sha=$after_sha" >> "$GITHUB_OUTPUT"
@@ -521,12 +521,18 @@ jobs:
           fi
 
           # 本次构建实际启用的软件包与主题（取 .config 与软件包仓库提供包的交集）
+          ALL_FILE="$(mktemp)"
           PACKAGES_FILE="$(mktemp)"
           THEMES_FILE="$(mktemp)"
           for link in package/feeds/AspirantH/*; do
             [ -e "$link" ] || continue
             pkg="$(basename "$link")"
-            grep -qx "CONFIG_PACKAGE_${pkg}=y" .config || continue
+            grep -Eq "CONFIG_PACKAGE_${pkg}=[ym]" .config || continue
+            printf '%s\n' "$pkg" >> "$ALL_FILE"
+          done
+          # 同时启用 luci-app-xxx 与 xxx 时只显示 xxx
+          awk 'NR==FNR { seen[$0]=1; next } /^luci-app-/ { base=substr($0,10); if (seen[base]) next } { print }' \
+            "$ALL_FILE" "$ALL_FILE" | sort -u | while IFS= read -r pkg; do
             case "$pkg" in
               luci-theme-*) printf '%s\n' "${pkg#luci-theme-}" >> "$THEMES_FILE" ;;
               *)            printf '%s\n' "$pkg" >> "$PACKAGES_FILE" ;;
@@ -603,7 +609,7 @@ jobs:
 
           cat "$NOTES"
           cat "$NOTES" >> "$GITHUB_STEP_SUMMARY"
-          rm -f "$PACKAGES_FILE" "$THEMES_FILE"
+          rm -f "$ALL_FILE" "$PACKAGES_FILE" "$THEMES_FILE"
 
       - name: Cache
         id: cache
@@ -854,6 +860,25 @@ jobs:
           draft: false
           prerelease: false
           generate_release_notes: false
+
+      - name: Clean old release assets
+        if: env.RELEASE_FILE != ''
+        env:
+          GH_TOKEN: ${{ secrets.TOKEN_OPENWRT }}
+          TAG: "${{ env.OW_TAG }}${{ env.VARIANT_SUFFIX }}"
+        run: |
+          set -euo pipefail
+          # 仅保留本次发布的资产，清理同一 Release 中此前累积的旧版产物
+          printf '%s\n' "${RELEASE_ASSETS}" | while IFS= read -r path; do
+            basename "$path"
+          done | sort -u > "${RUNNER_TEMP}/keep-assets.txt"
+          gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' \
+            | grep -vxFf "${RUNNER_TEMP}/keep-assets.txt" > "${RUNNER_TEMP}/old-assets.txt" || true
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            echo "删除旧资产: $name"
+            gh release delete-asset "$TAG" "$name" --repo "${GITHUB_REPOSITORY}" --yes
+          done < "${RUNNER_TEMP}/old-assets.txt"
 
       - name: Upload
         id: upload-webdav
