@@ -86,11 +86,15 @@ if [ -d "$LUCI_MOD_SYSTEM" ]; then
 fi
 
 # 为 nftables、libnftnl 和 firewall4 补上 fullcone 表达式支持
-install -D -m 644 devices/common/patches/fullconenat/nftables-fullcone.patch \
+case "$REPO_BRANCH" in
+  main) FULLCONE_PATCHES="devices/common/patches/fullconenat/main" ;;
+  *)    FULLCONE_PATCHES="devices/common/patches/fullconenat/stable" ;;
+esac
+install -D -m 644 "$FULLCONE_PATCHES/nftables-fullcone.patch" \
   package/network/utils/nftables/patches/002-nftables-add-fullcone-expression-support.patch
-install -D -m 644 devices/common/patches/fullconenat/libnftnl-fullcone.patch \
+install -D -m 644 "$FULLCONE_PATCHES/libnftnl-fullcone.patch" \
   package/libs/libnftnl/patches/001-libnftnl-add-fullcone-expression-support.patch
-install -D -m 644 devices/common/patches/fullconenat/firewall4-fullcone.patch \
+install -D -m 644 "$FULLCONE_PATCHES/firewall4-fullcone.patch" \
   package/network/config/firewall4/patches/001-firewall4-add-support-for-fullcone-nat.patch
 sed -i 's/+kmod-nft-nat \\/+kmod-nft-nat +kmod-nft-fullcone \\/' \
   package/network/config/firewall4/Makefile
