@@ -355,9 +355,9 @@ jobs:
           git add devices/common/.config devices/common/settings.ini
           git diff --cached --quiet || {
             git commit -m "ci: sync manual build settings"
-            git fetch origin "${{ github.ref_name }}"
+            git fetch origin "refs/heads/${{ github.ref_name }}"
             git rebase "origin/${{ github.ref_name }}"
-            git push origin HEAD:${{ github.ref_name }}
+            git push origin "HEAD:refs/heads/${{ github.ref_name }}"
           }
 
       - name: Replace OpenList frontend with FlintyLemming openlist-web
