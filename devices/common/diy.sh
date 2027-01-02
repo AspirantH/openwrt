@@ -100,9 +100,15 @@ sed -i 's/+kmod-nft-nat \\/+kmod-nft-nat +kmod-nft-fullcone \\/' \
   package/network/config/firewall4/Makefile
 
 # 补齐 luci-base 的在线用户、温度 RPC 与 fullcone 特性，并在防火墙通用设置中提供开关
-patch -p1 -d feeds/luci/modules/luci-base/root/usr/share/rpcd/ucode \
-  < devices/common/patches/luci/luci-base-rpc.patch
-patch -p1 -d feeds/luci/applications/luci-app-firewall/htdocs/luci-static/resources/view/firewall \
-  < devices/common/patches/luci/luci-app-firewall-fullcone.patch
+patch -p1 -d feeds/luci < devices/common/patches/luci/luci-base-rpc.patch
+patch -p1 -d feeds/luci < devices/common/patches/luci/luci-app-firewall-fullcone.patch
+cat >> feeds/luci/applications/luci-app-firewall/po/zh_Hans/firewall.po <<'EOF'
+
+msgid "Enable FullCone NAT"
+msgstr "启用全锥型 NAT"
+
+msgid "Enable FullCone NAT6"
+msgstr "启用 IPv6 全锥型 NAT"
+EOF
 
 rm -rf package/feeds/packages/jool package/feeds/routing/batman-adv

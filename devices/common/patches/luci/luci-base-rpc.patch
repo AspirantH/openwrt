@@ -1,5 +1,5 @@
---- a/luci.uc
-+++ b/luci.uc
+--- a/modules/luci-base/root/usr/share/rpcd/ucode/luci
++++ b/modules/luci-base/root/usr/share/rpcd/ucode/luci
 @@ -209,6 +209,7 @@
  			let result = {
  				firewall:   access('/sbin/fw3') == true,
