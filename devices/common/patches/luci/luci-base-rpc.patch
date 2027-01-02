@@ -1,0 +1,48 @@
+--- a/luci.uc
++++ b/luci.uc
+@@ -209,6 +209,7 @@
+ 			let result = {
+ 				firewall:   access('/sbin/fw3') == true,
+ 				firewall4:  access('/sbin/fw4') == true,
++				fullcone:   access('/sys/module/nft_fullcone/refcnt') == true,
+ 				opkg:       access('/bin/opkg') == true,
+ 				bonding:    access('/sys/module/bonding'),
+ 				mii_tool:   access('/usr/sbin/mii-tool'),
+@@ -742,7 +743,37 @@
+ 
+ 			return { result: dev_stats };
+ 		}
++	},
++
++	getOnlineUsers: {
++		call: function() {
++			const fd = open('/proc/net/arp', 'r');
++			if (!fd)
++				return { onlineusers: 0 };
++
++			let onlineusers = 0;
++			for (let line = fd.read('line'); length(line); line = fd.read('line'))
++				if (match(trim(line), /^.*(0x2).*(br-lan)$/))
++					onlineusers++;
++			fd.close();
++
++			return { onlineusers: onlineusers };
++		}
++	},
++
++	getTempInfo: {
++		call: function() {
++			const fd = open('/sys/class/thermal/thermal_zone0/temp', 'r');
++			if (!fd)
++				return {};
++
++			const temp = trim(fd.read('all') || '');
++			fd.close();
++
++			return temp ? { tempinfo: temp } : {};
++		}
+ 	}
++
+ };
+ 
+ return { luci: methods };

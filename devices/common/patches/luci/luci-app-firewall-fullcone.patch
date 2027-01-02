@@ -1,0 +1,15 @@
+--- a/zones.js
++++ b/zones.js
+@@ -40,6 +40,12 @@
+ 		s.anonymous = true;
+ 		s.addremove = false;
+ 
++		if (L.hasSystemFeature('fullcone')) {
++			o = s.option(form.Flag, 'fullcone', _('Enable FullCone NAT'));
++			o = s.option(form.Flag, 'fullcone6', _('Enable FullCone NAT6'));
++			o.default = '0';
++		}
++
+ 		o = s.option(form.Flag, 'synflood_protect', _('Enable SYN-flood protection'));
+ 		o.cfgvalue = function(section_id) {
+ 			const val = uci.get('firewall', section_id, 'synflood_protect');
